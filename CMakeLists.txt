@@ -73,7 +73,7 @@ set(AISUITE_SNODEC_COMPONENTS core net-un-stream-legacy net-in-stream-legacy
 )
 
 find_package(
-    snodec 3.0.0 CONFIG REQUIRED COMPONENTS ${AISUITE_SNODEC_COMPONENTS}
+    snodec 4.0.0 CONFIG REQUIRED COMPONENTS ${AISUITE_SNODEC_COMPONENTS}
 )
 
 set(AISUITE_CODEX_FRONTEND_TLS_DEFAULT OFF)
@@ -164,7 +164,7 @@ add_subdirectory(src/ai/model)
 if(AISUITE_ENABLE_ANTHROPIC)
     find_package(OpenSSL REQUIRED)
     find_package(
-        snodec 3.0.0 CONFIG REQUIRED COMPONENTS http-client http-server
+        snodec 4.0.0 CONFIG REQUIRED COMPONENTS http-client http-server
                                                 net-in-stream-tls
     )
     add_subdirectory(src/ai/http)
