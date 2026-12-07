@@ -1,5 +1,7 @@
 #include <ai/openai/codex/protocol/JsonLineFramer.h>
 
+#include <nlohmann/json.hpp>
+
 int main() {
     ai::openai::codex::protocol::JsonLineFramer framer(1024);
     bool received = false;
