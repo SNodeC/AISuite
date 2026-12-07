@@ -10,12 +10,12 @@ if("@AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET@" STREQUAL "ON")
          websocket-client
     )
 endif()
-find_dependency(snodec 5.0.0 CONFIG COMPONENTS ${_AISUITE_SNODEC_COMPONENTS})
+find_dependency(snodec 4.2.0 CONFIG COMPONENTS ${_AISUITE_SNODEC_COMPONENTS})
 if("@AISUITE_ENABLE_ANTHROPIC@" STREQUAL "ON")
     find_dependency(OpenSSL)
     find_dependency(
         snodec
-        5.0.0
+        4.2.0
         CONFIG
         COMPONENTS
         http-client
