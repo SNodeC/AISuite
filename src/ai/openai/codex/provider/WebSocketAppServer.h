@@ -8,8 +8,7 @@
 #include "ai/openai/codex/bridge/Endpoint.h"
 #include "core/socket/stream/SocketContextFactory.h"
 #include "net/config/ConfigInstance.h"
-#include "web/http/ConfigWebSocket.h"   // IWYU pragma: keep
-#include "web/http/client/ConfigHTTP.h" // IWYU pragma: keep
+#include "web/http/client/Client.h"
 #include "web/http/client/Request.h"
 
 #include <cstddef>
@@ -17,7 +16,6 @@
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
-#include <utility>
 
 namespace ai::openai::codex::bridge {
     class CodexBridge;
@@ -68,43 +66,8 @@ namespace ai::openai::codex::provider {
     };
 
     template <template <typename SocketContextFactoryT, typename... Args> typename SocketClientT>
-    class WebSocketHttpClient
-        : public SocketClientT<WebSocketHttpSocketContextFactory,
-                               std::function<void(const std::shared_ptr<web::http::client::MasterRequest>&)>,
-                               std::function<void(const std::shared_ptr<web::http::client::MasterRequest>&)>,
-                               std::function<net::config::ConfigInstance&()>,
-                               std::shared_ptr<WebSocketAppServerState>> {
-    private:
-        using MasterRequest = web::http::client::MasterRequest;
-        using Super = SocketClientT<WebSocketHttpSocketContextFactory,
-                                    std::function<void(const std::shared_ptr<MasterRequest>&)>,
-                                    std::function<void(const std::shared_ptr<MasterRequest>&)>,
-                                    std::function<net::config::ConfigInstance&()>,
-                                    std::shared_ptr<WebSocketAppServerState>>;
-
-    public:
-        using SocketConnection = typename Super::SocketConnection;
-
-        WebSocketHttpClient(const std::string& name,
-                            std::function<void(const std::shared_ptr<MasterRequest>&)> onHttpConnected,
-                            std::function<void(const std::shared_ptr<MasterRequest>&)> onHttpDisconnected,
-                            std::shared_ptr<WebSocketAppServerState> state)
-            : Super(name,
-                    std::move(onHttpConnected),
-                    std::move(onHttpDisconnected),
-                    [this]() -> net::config::ConfigInstance& { return *Super::getConfig(); },
-                    std::move(state)) {
-            Super::getConfig()->net::config::ConfigInstance::template newSubCommand<web::http::client::ConfigHTTP>();
-            Super::getConfig()->net::config::ConfigInstance::template newSubCommand<web::http::ConfigWebSocket>();
-            Super::setOnConnect(
-                [config = Super::getConfig()->net::config::ConfigInstance::template getSubCommand<web::http::client::ConfigHTTP>()](
-                    SocketConnection* connection) {
-                    if (config->getHostHeader().empty()) {
-                        config->setHostHeader(connection->getConfig()->Remote::getSocketAddress().toString(false));
-                    }
-                });
-        }
-    };
+    using WebSocketHttpClient =
+        web::http::client::Client<SocketClientT, WebSocketHttpSocketContextFactory, std::shared_ptr<WebSocketAppServerState>>;
 
     void linkAppServerWebSocketClient();
 
