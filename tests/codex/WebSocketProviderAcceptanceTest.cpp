@@ -300,16 +300,13 @@ namespace {
                                               "bridge-to-provider",
                                               "http-upgrade-request",
                                               {{"url", request->url}});
-            response->upgrade(request, [&scenario, response](const std::string& selected) {
+            response->upgrade(request, [&scenario](const std::string& selected) {
                 tests::codex::traceCommunication(transportName(scenario.transport),
                                                   "fake-app-server",
                                                   "provider-to-bridge",
                                                   "http-upgrade-response",
                                                   {{"selectedProtocol", selected}});
-                if (selected == WebSocketUpgrade) {
-                    response->end();
-                } else {
-                    response->sendStatus(400);
+                if (selected != WebSocketUpgrade) {
                     scenario.fail(std::string(transportName(scenario.transport)) + " failed to select WebSocket protocol");
                 }
             });

@@ -74,13 +74,7 @@ namespace apps::codex_bridge {
                     *response->getSocketContext()->getSocketConnection();
                 try {
                     ai::openai::codex::frontend::ScopedWebSocketUpgrade upgrade(connection, bridge, maximumFrameBytes);
-                    response->upgrade(request, [response](const std::string& selected) {
-                        if (selected.empty()) {
-                            response->sendStatus(400);
-                        } else {
-                            response->end();
-                        }
-                    });
+                    response->upgrade(request, [](const std::string&) {});
                 } catch (...) {
                     response->sendStatus(500);
                 }
