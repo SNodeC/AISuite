@@ -478,6 +478,37 @@ int main(int argc, char** argv) {
         temporary.observations().enable(binding, fixture);
         test.expect(temporary.observations().status().state == "checking", "destruction with a pending read requires no live observer");
     }
+    events.disable();
+    events.suspend();
+    events.resume();
+    test.expect(events.status().state == "disabled", "suspend and resume cannot recreate disabled authority");
+    armFixture();
+    const auto discarded = events.status().stale;
+    count = requests.size();
+    events.suspend();
+    events.resume();
+    test.expect(events.status().state == "draining", "resume waits for the admitted consume");
+    events.disable();
+    events.suspend();
+    events.resume();
+    reply(sample("disabled-late"));
+    test.expect(requests.size() == count && events.status().state == "disabled" && events.status().stale == discarded + 1,
+                "disabling during drain wins over suspend, resume and stale completion");
+    sdk.transportDisconnected("between grants");
+    events.suspend();
+    events.resume();
+    sdk.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 13));
+    sdk.receive(protocol::providerEvent("ready", 7, 14));
+    test.expect(events.status().state == "disabled" && requests.size() == count, "reconnection cannot revive disabled authority");
+    events.enable(creating, fixture);
+    const auto creation = requests.back().at("id");
+    events.enable(creating, fixture);
+    respond(creation, {{"thread", {{"id", "alpha"}}}});
+    test.expect(requests.back().at("method") == "thread/read" && requests.back().at("params").at("threadId") == "alpha",
+                "repeating a grant during creation reuses the admitted creation in the same workspace");
+    events.disable();
+    thread("idle");
+
     binding.policy = "context";
     binding.maxAgeMs = 1000;
     events.enable(binding, source.reception());

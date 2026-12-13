@@ -48,7 +48,7 @@ namespace apps::codex_bridge_client {
         nlohmann::json eventReport() const;
         void events(const std::string& action);
         const Configuration& configuration_;
-        enum class Startup { Enable, Disarmed, Done, Failed };
+        enum class Startup { Enable, Pause, Disarmed, Paused, Done, Failed };
         Startup startup_;
         bool claiming_ = false;
 

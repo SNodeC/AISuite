@@ -82,6 +82,117 @@ class Controller(unittest.TestCase):
         self.assertEqual(params, {"threadId": "alpha"})
         self.reply(thread={"id": "alpha", "status": {"type": "idle"}})
 
+    def barrier(self):
+        self.serial = getattr(self, "serial", 0) + 1
+        self.command("raw " + json.dumps({"jsonrpc": "2.0", "id": self.serial, "method": "thread/list", "params": {}}))
+        self.read("thread/list")
+        self.reply(data=[])
+
+    def test_disable_then_suspend_before_provider(self):
+        self.launch("alpha")
+        for action in ("disable", "suspend", "resume", "status"):
+            self.command("events " + action)
+        self.barrier()
+        self.provider()
+        self.assertTrue(select.select([self.ready], [], [], 2)[0])
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        self.barrier()
+        self.command("events enable")
+        self.resolve()
+
+    def test_disable_then_suspend_during_resolution(self):
+        self.launch("alpha")
+        self.provider()
+        self.read("thread/read")
+        old = self.request["id"]
+        for action in ("disable", "suspend", "resume", "status"):
+            self.command("events " + action)
+        self.barrier()
+        self.send(kind="appserver", payload={"id": old, "result": {}})
+        self.barrier()
+        self.command("events enable")
+        self.resolve()
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertNotIn('"state":"suspended"', output)
+
+    def test_repeat_enable_during_creation(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project))
+        self.provider()
+        self.read("thread/start")
+        creating = self.request["id"]
+        self.command("events enable")
+        self.barrier()
+        self.send(kind="appserver", payload={"id": creating, "result": {"thread": {"id": "created"}}})
+        self.assertEqual(self.read("mcpServerStatus/list")["threadId"], "created")
+
+    def test_repeat_enable_through_startup_and_wait(self):
+        self.launch("alpha")
+        self.command("events enable")
+        self.barrier()
+        self.provider()
+        for method, result in (
+            ("thread/read", {"thread": {"id": "alpha", "status": {"type": "idle"}}}),
+            ("mcpServerStatus/list", {"data": [{"name": "mqtt", "tools": {"mqtt_wait": {}}}]}),
+            ("mcpServer/tool/call", {"structuredContent": {"connected": True, "waits": 0}}),
+            ("mcpServer/tool/call", {"structuredContent": {"subscriptions": [
+                {"filter": "test/in", "desired": True, "state": "active"}]}}),
+            ("mcpServer/tool/call", {"structuredContent": {"status": "timeout"}}),
+        ):
+            params = self.read(method)
+            request_id = self.request["id"]
+            self.command("events enable")
+            self.command("events enable")
+            self.barrier()
+            self.send(kind="appserver", payload={"id": request_id, "result": result})
+        self.assertEqual(params["tool"], "mqtt_wait")
+        self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_status")
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertEqual(self.child.returncode, 0)
+        self.assertNotIn('"state":"suspended"', output)
+        self.assertNotIn('"state":"draining"', output)
+
+    def test_disable_during_new(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project))
+        self.provider()
+        self.read("thread/start")
+        creating = self.request["id"]
+        self.command("events disable")
+        self.barrier()
+        self.send(kind="appserver", payload={"id": creating, "result": {"thread": {"id": "alpha"}}})
+        self.command("events suspend")
+        self.command("events resume")
+        self.barrier()
+        self.command("events enable")
+        self.resolve()
+
+    def test_disable_paused_startup(self):
+        self.launch("alpha")
+        self.command("events suspend")
+        self.barrier()
+        self.provider()
+        self.assertTrue(select.select([self.ready], [], [], 2)[0])
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        for action in ("disable", "suspend", "resume"):
+            self.command("events " + action)
+        self.barrier()
+        self.command("events enable")
+        self.resolve()
+
+    def test_suspend_resume_before_provider(self):
+        self.launch("alpha")
+        self.command("events suspend")
+        self.command("events resume")
+        self.barrier()
+        self.provider()
+        self.resolve()
+
     def test_terminal_after_retry(self):
         retry = ["codex-bridge-client-unix", "socket", "--retry=true", "--retry-on-fatal=true", "--retry-tries=1",
                  "--retry-timeout=1", "--reconnect=false"]

@@ -91,12 +91,12 @@ namespace apps::codex_bridge_client {
         if (fd != 0 && (fd < 3 || ::write(fd, "ready\n", 6) != 6)) {
             startupFailure("cannot notify supervisor");
         } else {
-            startup_ = Startup::Done;
+            startup_ = startup_ == Startup::Pause ? Startup::Paused : Startup::Done;
         }
     }
 
     bool ClientSession::starting() const {
-        return startup_ == Startup::Enable || startup_ == Startup::Disarmed;
+        return startup_ == Startup::Enable || startup_ == Startup::Pause || startup_ == Startup::Disarmed;
     }
 
     bool ClientSession::failed() const {
@@ -126,10 +126,11 @@ namespace apps::codex_bridge_client {
     nlohmann::json ClientSession::eventReport() const {
         const auto& status = sdk_.observations().status();
         const auto source = configuration_.source();
+        const bool paused = startup_ == Startup::Pause || startup_ == Startup::Paused;
         const auto& b = status.binding;
         return {{"kind", "client.observations"},
-                {"state", status.state},
-                {"reason", status.reason},
+                {"state", paused ? "suspended" : status.state},
+                {"reason", paused ? "user" : status.reason},
                 {"controller", sdk_.isController()},
                 {"providerReady", sdk_.providerReady()},
                 {"conversation", b.conversation},
@@ -158,12 +159,19 @@ namespace apps::codex_bridge_client {
     void ClientSession::events(const std::string& action) {
         auto& observations = sdk_.observations();
         const auto& status = observations.status();
-        const bool start = action == "enable" || (action == "resume" && status.state == "suspended" && status.binding.conversation.empty());
+        const bool start = action == "enable" || (action == "resume" && (startup_ == Startup::Pause || startup_ == Startup::Paused));
         const bool available = sdk_.isController() && sdk_.providerReady();
-        if (starting() && action != "status" && action != "resume") {
-            startup_ = start ? Startup::Enable : Startup::Disarmed;
+        // Before the first binding only the configured startup intent can be paused.
+        if (start || action == "disable") {
+            if (starting()) {
+                startup_ = start ? Startup::Enable : Startup::Disarmed;
+            } else if (startup_ == Startup::Paused) {
+                startup_ = Startup::Done;
+            }
+        } else if (action == "suspend" && startup_ == Startup::Enable) {
+            startup_ = status.active() ? Startup::Disarmed : Startup::Pause;
         }
-        if (start && (available || startup_ == Startup::Done)) {
+        if (start && !status.active() && (available || startup_ == Startup::Done)) {
             auto binding = configuration_.binding();
             if (binding.conversation == "new" && !status.binding.conversation.empty()) {
                 binding.conversation = status.binding.conversation;
@@ -173,16 +181,12 @@ namespace apps::codex_bridge_client {
             observations.disable();
         } else if (action == "suspend") {
             observations.suspend();
-        } else if (action == "resume") {
-            if (startup_ == Startup::Disarmed && status.state == "suspended") {
-                startup_ = Startup::Enable;
-            } else {
-                observations.resume();
-            }
+        } else if (action == "resume" && !start) {
+            observations.resume();
         } else {
             presenter_.bridgeEvent(eventReport());
         }
-        if (available && startup_ == Startup::Disarmed) {
+        if (available && starting() && startup_ != Startup::Enable) {
             ready();
         }
     }

@@ -61,8 +61,7 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::invalidate(std::string reason, bool disabled) {
-        if (status_.active() || (disabled && status_.state != "disabled") ||
-            (reason == "user" && (status_.state == "disabled" || status_.reason == "binding replaced"))) {
+        if (status_.active() || (disabled && status_.state != "disabled") || (reason == "user" && status_.reason == "binding replaced")) {
             ++epoch_;
             timer_.cancel();
             if (held_) {
@@ -98,11 +97,6 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::enable(agent::ObservationBinding binding, McpSource source) {
-        // Only a disarmed binding can reuse the identity of its own unfinished creation.
-        if (pending_ == Pending::Creation &&
-            (status_.active() || binding.conversation != "new" || binding.workspace != status_.binding.workspace)) {
-            pending_ = Pending::Request;
-        }
         // The retiring receiver may synchronously replace or disarm the binding.
         const auto next = epoch_ + 1;
         if (status_.active()) {
@@ -111,6 +105,10 @@ namespace ai::openai::codex::frontend {
             ++epoch_;
         }
         if (epoch_ == next) {
+            // Reuse an admitted creation only for the same workspace and creation intent.
+            if (pending_ == Pending::Creation && (binding.conversation != "new" || binding.workspace != status_.binding.workspace)) {
+                pending_ = Pending::Request;
+            }
             generation_ = sdk_.providerGeneration();
             status_.binding = std::move(binding);
             source_ = std::move(source);
