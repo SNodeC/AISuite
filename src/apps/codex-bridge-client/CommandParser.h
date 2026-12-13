@@ -23,6 +23,9 @@ namespace apps::codex_bridge_client {
     struct WatchCommand { bool enabled = true; };
     struct SnapshotCommand {};
     struct ReplayCommand { std::uint64_t sequence = 0; };
+    struct EventsCommand {
+        std::string action;
+    };
     struct ControllerAcquireCommand {};
     struct ControllerReleaseCommand {};
     struct ThreadListCommand { ai::openai::codex::generated::v2::ThreadListParams parameters; };
@@ -45,6 +48,7 @@ namespace apps::codex_bridge_client {
                                        WatchCommand,
                                        SnapshotCommand,
                                        ReplayCommand,
+                                       EventsCommand,
                                        ControllerAcquireCommand,
                                        ControllerReleaseCommand,
                                        ThreadListCommand,

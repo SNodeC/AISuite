@@ -231,7 +231,14 @@ namespace apps::codex_bridge_client {
                 ? ParsedCommand(RawCommand{std::move(message)})
                 : ParsedCommand(error("raw requires one valid app-server JSON-RPC message"));
         }
-        return error("unknown command; enter 'help' for available commands");
+        ParsedCommand command = error("unknown command; enter 'help' for available commands");
+        if (name == "events") {
+            const bool valid =
+                remainder == "enable" || remainder == "disable" || remainder == "suspend" || remainder == "resume" || remainder == "status";
+            command = valid ? ParsedCommand(EventsCommand{std::string(remainder)})
+                            : ParsedCommand(error("usage: events enable|disable|suspend|resume|status"));
+        }
+        return command;
     }
 
     std::string CommandParser::helpText() {
@@ -243,6 +250,7 @@ namespace apps::codex_bridge_client {
                "  replay <sequence>\n"
                "  acquire\n"
                "  release\n"
+               "  events enable|disable|suspend|resume|status\n"
                "  threads\n"
                "  start [--cwd <path>] [--model <model>]\n"
                "        [--model-provider <provider>] [--approval-policy <policy>]\n"

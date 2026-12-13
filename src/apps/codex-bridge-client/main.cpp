@@ -92,6 +92,7 @@ int main(int argc, char* argv[]) {
         app::ClientSession session(
             sdk,
             presenter,
+            *configuration,
             [&] {
                 if (requestReconnect) {
                     requestReconnect();
@@ -230,6 +231,9 @@ int main(int argc, char* argv[]) {
                 return;
             }
             shutdownRequested = true;
+            if (sdk.observations().status().active()) {
+                sdk.observations().disable();
+            }
             reconnectPending = false;
             if (input != nullptr) {
                 input->stop();
@@ -245,8 +249,14 @@ int main(int argc, char* argv[]) {
 
         app::StdinReader stdinReader(
             maximumFrameBytes,
-            [&](std::string line) { session.execute(parser.parse(line)); },
-            [&] { requestQuit(); },
+            [&](std::string line) {
+                session.execute(parser.parse(line));
+            },
+            [&] {
+                if (!configuration->events()) {
+                    requestQuit();
+                }
+            },
             [&](std::string reason) {
                 presenter.error(reason);
                 requestQuit();
@@ -326,6 +336,9 @@ int main(int argc, char* argv[]) {
         });
 
         result = core::SNodeC::start();
+        if (session.failed()) {
+            result = 1;
+        }
         eventLoopRunning = false;
         stdinReader.stop();
         reconnectPending = false;

@@ -7,6 +7,7 @@
 #include "ai/openai/codex/frontend/CodexBridge.h"
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
+#include "apps/codex-bridge-client/Configuration.h"
 #include "apps/codex-bridge-client/Presenter.h"
 
 #include <nlohmann/detail/json_ref.hpp>
@@ -14,6 +15,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 
@@ -23,18 +25,103 @@ namespace apps::codex_bridge_client {
 
     ClientSession::ClientSession(codex::frontend::CodexBridge& sdk,
                                  Presenter& presenter,
+                                 const Configuration& configuration,
                                  std::function<void()> reconnect,
                                  std::function<void()> quit)
-        : sdk_(sdk)
+        : configuration_(configuration)
+        , starting_(configuration.events())
+        , sdk_(sdk)
         , presenter_(presenter)
         , reconnect_(std::move(reconnect))
         , quit_(std::move(quit)) {
         sdk_.onRawJson([this](codex::protocol::AppServerDirection direction, const nlohmann::json& message) {
             if (direction == codex::protocol::AppServerDirection::FromAppServer) {
-                presenter_.appServerMessage(message);
+                if (configuration_.events() && codex::protocol::classifyJsonRpc(message) == codex::protocol::JsonRpcKind::Request) {
+                    presenter_.error("Unattended server request refused without approval");
+                } else {
+                    presenter_.appServerMessage(message);
+                }
             }
         });
-        sdk_.onBridgeEvent([this](const nlohmann::json& message) { presenter_.bridgeEvent(message); });
+        sdk_.onBridgeEvent([this](const nlohmann::json& message) {
+            presenter_.bridgeEvent(message);
+            if (starting_) {
+                startup(message);
+            }
+        });
+        if (starting_) {
+            presenter_.setWatchEnabled(false);
+        }
+        sdk_.observations().onChange([this](const auto& status, const auto* observation) {
+            auto report = sdk_.observations().report();
+            if (observation) {
+                report["id"] = observation->id;
+                report["receivedMs"] = observation->receivedMs;
+                if (status.binding.policy == "display") {
+                    report["observation"] = nlohmann::json::parse(observation->content);
+                }
+            }
+            presenter_.bridgeEvent(report);
+            if (starting_ && status.state == "receiving") {
+                const int fd = configuration_.readyDescriptor();
+                if (fd != 0 && (fd < 3 || ::write(fd, "ready\n", 6) != 6)) {
+                    startupFailure("cannot notify supervisor");
+                } else {
+                    starting_ = false;
+                }
+            } else if (starting_ && status.state == "suspended") {
+                startupFailure(status.reason);
+            }
+        });
+    }
+
+    ClientSession::~ClientSession() {
+        sdk_.observations().onChange({});
+        sdk_.onRawJson({});
+        sdk_.onBridgeEvent({});
+    }
+
+    void ClientSession::startupFailure(std::string message) {
+        starting_ = false;
+        failed_ = true;
+        presenter_.error(message);
+        quit_();
+    }
+
+    bool ClientSession::failed() const {
+        return failed_;
+    }
+
+    void ClientSession::startup(const nlohmann::json& message) {
+        if (sdk_.providerReady() && sdk_.isController() && sdk_.observations().status().state == "disabled") {
+            events("enable");
+        } else if (!sdk_.isController() && (sdk_.controllerConnectionId() || message.value("code", "") == "controller-claim-rejected")) {
+            startupFailure("another frontend owns controller authority");
+        } else if (!claiming_ && !sdk_.isController() && message.value("kind", "") == "bridge.controller") {
+            claiming_ = true;
+            if (!sdk_.claimController()) {
+                startupFailure("controller claim refused");
+            }
+        }
+    }
+
+    void ClientSession::events(const std::string& action) {
+        auto& observations = sdk_.observations();
+        if (action == "enable") {
+            auto binding = configuration_.binding();
+            if (binding.conversation == "new" && !observations.status().binding.conversation.empty()) {
+                binding.conversation = observations.status().binding.conversation;
+            }
+            observations.enable(std::move(binding));
+        } else if (action == "disable") {
+            observations.disable();
+        } else if (action == "suspend") {
+            observations.suspend();
+        } else if (action == "resume") {
+            observations.resume();
+        } else {
+            presenter_.bridgeEvent(observations.report());
+        }
     }
 
     void ClientSession::execute(ParsedCommand command) {
@@ -49,6 +136,8 @@ namespace apps::codex_bridge_client {
                     quit_();
                 } else if constexpr (std::is_same_v<T, ReconnectCommand>) {
                     reconnect_();
+                } else if constexpr (std::is_same_v<T, EventsCommand>) {
+                    events(value.action);
                 } else if constexpr (std::is_same_v<T, WatchCommand>) {
                     presenter_.setWatchEnabled(value.enabled);
                     presenter_.localMessage(value.enabled ? "watch on" : "watch off");
