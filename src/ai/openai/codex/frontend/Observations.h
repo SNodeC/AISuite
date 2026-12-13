@@ -5,6 +5,7 @@
 #include "ai/agent/Observation.h"
 
 #include <core/timer/Timer.h>
+#include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -55,7 +56,13 @@ namespace ai::openai::codex::frontend {
         bool busy() const;
         void lifecycle(const nlohmann::json& message);
         void submitting(const nlohmann::json& message);
-        void submitted(const std::string& conversation, const nlohmann::json& message);
+        struct Terminals {
+            std::map<std::string, std::string> outcomes;
+            std::size_t capacity = 0;
+            bool overflow = false;
+        };
+        void submitted(const std::string& conversation, const nlohmann::json& message, const Terminals* early, bool event);
+        void finished(const std::string& status);
         template <typename Operation, typename Callback>
         void request(nlohmann::json params, Callback callback, McpSource::Classify consuming = nullptr);
         void begin();
@@ -78,11 +85,10 @@ namespace ai::openai::codex::frontend {
         std::uint64_t generation_ = 0;
         enum class Pending { None, Request, Creation };
         Pending pending_ = Pending::None;
-        bool activeTurn_ = false;
-        bool cancelling_ = false;
+        bool threadActive_ = false;
         std::string eventTurn_;
         std::string eventConversation_;
-        std::string turnId_;
+        std::map<std::string, bool> turns_; // Live turn ID to interruption in progress
         std::optional<agent::Observation> held_;
         core::timer::Timer timer_;
     };

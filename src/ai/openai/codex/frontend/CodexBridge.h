@@ -177,6 +177,7 @@ namespace ai::openai::codex::frontend {
         struct Pending {
             PendingHandler handler;
             std::string conversation;
+            std::shared_ptr<Observations::Terminals> terminals;
             void complete(const nlohmann::json& message) const noexcept;
         };
 

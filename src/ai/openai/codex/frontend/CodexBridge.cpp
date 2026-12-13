@@ -4,6 +4,7 @@
 
 #include "ai/openai/codex/frontend/CodexBridge.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -67,8 +68,11 @@ namespace ai::openai::codex::frontend {
             }
             if (type == Kind::Response && id) {
                 if (auto request = pending_.extract(*id)) {
-                    observations_.submitted(request.mapped().conversation, *payload);
-                    request.mapped().complete(*payload);
+                    const auto& pending = request.mapped();
+                    if (!pending.conversation.empty()) {
+                        observations_.submitted(pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload));
+                    }
+                    pending.complete(*payload);
                 }
             } else if (type == Kind::Notification || type == Kind::Request) {
                 const auto& handlers = type == Kind::Request ? serverRequestHandlers_ : serverNotificationHandlers_;
@@ -193,7 +197,7 @@ namespace ai::openai::codex::frontend {
             id = prefix + std::to_string(nextRequestNumber_++);
             key = nlohmann::json(id).dump();
         } while (pending_.contains(key));
-        Pending request{std::move(handler), {}};
+        Pending request{std::move(handler), {}, {}};
         if (!connectionId_ || !providerReady_) {
             request.complete(protocol::jsonRpcError(id,
                                                     connectionId_ ? -32002 : -32021,
@@ -236,12 +240,27 @@ namespace ai::openai::codex::frontend {
     bool CodexBridge::sendAppServerMessage(const nlohmann::json& message) {
         const bool request = protocol::classifyJsonRpc(message) == protocol::JsonRpcKind::Request;
         const bool observation = request && observationMessage(message);
-        if (request && !observation) {
+        if (request) {
             const auto& params = message.find("params");
             const auto& method = message.at("method");
             if (params != message.end() && params->is_object() && params->contains("threadId") && params->at("threadId").is_string() &&
                 (method == "turn/start" || method == "turn/interrupt")) {
-                pending_.at(*protocol::jsonRpcIdKey(message)).conversation = params->at("threadId").get<std::string>();
+                auto& pending = pending_.at(*protocol::jsonRpcIdKey(message));
+                pending.conversation = params->at("threadId").get<std::string>();
+                if (method == "turn/start") {
+                    // Allow one prior turn plus the peak number of overlapping starts on this thread.
+                    std::size_t capacity = 2;
+                    for (const auto& [key, peer] : pending_) {
+                        if (&peer != &pending && peer.terminals && peer.conversation == pending.conversation) {
+                            pending.terminals = peer.terminals;
+                            ++capacity;
+                        }
+                    }
+                    if (!pending.terminals) {
+                        pending.terminals = std::make_shared<Observations::Terminals>();
+                    }
+                    pending.terminals->capacity = std::max(pending.terminals->capacity, capacity);
+                }
             }
         }
         const bool sent = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});

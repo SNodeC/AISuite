@@ -529,6 +529,225 @@ int main(int argc, char** argv) {
     test.expect(sequence.size() == 3, "unregistered receiver stays retired through late completion");
     events.onChange({});
 
+    // The response identifies the submitted turn. Notifications can win the race to the frontend.
+    const auto terminal = [&](const std::string& id, const std::string& status) {
+        notification("turn/completed", {{"turn", {{"id", id}, {"status", status}}}});
+    };
+    const auto started = [&](const std::string& id) {
+        notification("turn/started", {{"turn", {{"id", id}}}});
+    };
+    const auto activity = [&](const std::string& type) {
+        notification("thread/status/changed", {{"status", {{"type", type}}}});
+    };
+    const auto otherThread = [&](const std::string& id) {
+        const Json params{{"threadId", "beta"}, {"turn", {{"id", id}, {"status", "completed"}}}};
+        sdk.receive({{"kind", "appserver"}, {"payload", {{"method", "turn/completed"}, {"params", params}}}});
+    };
+    const auto acknowledge = [&](Json request, const std::string& id) {
+        respond(request, {{"turn", {{"id", id}, {"status", "inProgress"}}}});
+    };
+    const auto ordinaryStart = [&] {
+        return sdk.turnStart(codex::generated::v2::TurnStartParams(ordinary.at("params")), {});
+    };
+    const auto checkRead = [&](std::size_t before) {
+        test.expect(requests.size() == before + 1 && requests.back().at("method") == "thread/read",
+                    "final resolved operation releases exactly one fresh idle check");
+        events.disable();
+        if (requests.size() > before) {
+            thread("idle");
+        }
+    };
+    binding.policy = "turn";
+    armFixture();
+    const auto waiting = requests.back().at("id");
+    const auto early = ordinaryStart();
+    const auto later = ordinaryStart();
+    count = requests.size();
+    respond(waiting, sample("overlap"));
+    activity("active");
+    started("first-early");
+    terminal("first-early", "completed");
+    terminal("first-early", "completed");
+    activity("idle");
+    started("second-early");
+    acknowledge(early, "first-early");
+    terminal("second-early", "interrupted");
+    terminal("unrelated", "completed");
+    test.expect(requests.size() == count, "terminal events and idle do not discharge an unacknowledged submission");
+    acknowledge(later, "second-early");
+    checkRead(count);
+
+    armFixture();
+    const auto held = requests.back().at("id");
+    const auto firstPending = ordinaryStart();
+    const auto secondPending = ordinaryStart();
+    respond(held, sample("out-of-order"));
+    count = requests.size();
+    terminal("old", "completed");
+    started("live");
+    otherThread("live");
+    acknowledge(secondPending, "live");
+    acknowledge(firstPending, "old");
+    terminal("old", "completed");
+    activity("idle");
+    test.expect(requests.size() == count, "an older acknowledgement and foreign, duplicate or idle events cannot retire live work");
+    terminal("live", "completed");
+    checkRead(count);
+
+    armFixture();
+    const auto waitAck = requests.back().at("id");
+    test.expect(sdk.sendRawJson(ordinary), "admit raw turn for terminal-first ordering");
+    respond(waitAck, sample("raw"));
+    count = requests.size();
+    terminal("raw", "failed");
+    acknowledge(41, "raw");
+    test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read",
+                "a late raw acknowledgement cannot reactivate a completed turn");
+    if (requests.size() > count) {
+        thread("idle");
+        test.expect(requests.back().at("method") == "turn/start", "deferred observation proceeds after final eligibility read");
+        reply({{"turn", {{"id", "after-raw"}}}});
+        terminal("after-raw", "completed");
+    }
+    events.disable();
+
+    armFixture();
+    const auto waitParallel = requests.back().at("id");
+    const auto a = ordinaryStart();
+    const auto b = ordinaryStart();
+    respond(waitParallel, sample("parallel"));
+    count = requests.size();
+    acknowledge(a, "pending-a");
+    acknowledge(b, "pending-b");
+    terminal("pending-a", "completed");
+    activity("idle");
+    test.expect(requests.size() == count, "completion of one acknowledged submission cannot erase a second identified turn");
+    terminal("pending-b", "completed");
+    checkRead(count);
+
+    armFixture();
+    const auto waitBurst = requests.back().at("id");
+    std::vector<std::string> submissions;
+    for (int i = 0; i < 4; ++i) {
+        submissions.push_back(ordinaryStart());
+    }
+    respond(waitBurst, sample("drain"));
+    count = requests.size();
+    terminal("pre-existing", "completed");
+    for (const auto& submission : submissions) {
+        terminal(submission, "completed");
+        acknowledge(submission, submission);
+    }
+    checkRead(count);
+
+    armFixture();
+    const auto during = requests.back().at("id");
+    activity("active");
+    respond(during, sample("anonymous"));
+    count = requests.size();
+    activity("idle");
+    checkRead(count);
+
+    armFixture();
+    const auto heldInterrupt = requests.back().at("id");
+    started("cancel-first");
+    const auto interrupted =
+        sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams({{"threadId", "alpha"}, {"turnId", "cancel-first"}}), {});
+    respond(heldInterrupt, sample("cancel"));
+    count = requests.size();
+    terminal("cancel-first", "interrupted");
+    test.expect(requests.size() == count, "terminal before interrupt response keeps the interrupt pending");
+    respond(interrupted, Json::object());
+    checkRead(count);
+
+    for (const std::string outcome : {"completed", "failed", "interrupted", "unknown"}) {
+        armFixture();
+        reply(sample("event-" + outcome));
+        thread("idle");
+        const auto submission = requests.back().at("id");
+        const auto before = events.status();
+        const auto id = "turn-" + outcome;
+        activity("active");
+        started(id);
+        if (outcome == "failed") {
+            events.disable();
+        } else if (outcome == "interrupted") {
+            events.suspend();
+        }
+        otherThread(id);
+        terminal(id, outcome);
+        terminal(id, outcome);
+        terminal("different", "completed");
+        activity("idle");
+        test.expect(events.status().started == before.started, "no event attribution before successful correlation");
+        acknowledge(submission, id);
+        const auto& status = events.status();
+        test.expect(status.started == before.started + 1 && status.completed == before.completed + (outcome == "completed") &&
+                        status.interrupted == before.interrupted + (outcome == "interrupted") &&
+                        status.failed == before.failed + (outcome == "failed") &&
+                        status.uncertain == before.uncertain + (outcome == "unknown"),
+                    "terminal before event acknowledgement settles the matching outcome once, even after disarm");
+        test.expect(status.active() == (outcome == "completed" || outcome == "unknown"), "accounting cannot revive withdrawn authority");
+        const auto settled = status;
+        terminal(id, outcome);
+        acknowledge(submission, id);
+        test.expect(status.completed == settled.completed && status.failed == settled.failed && status.interrupted == settled.interrupted &&
+                        status.uncertain == settled.uncertain && status.started == settled.started,
+                    "duplicate terminal and retired acknowledgement cannot charge a second outcome");
+        events.disable();
+    }
+
+    armFixture();
+    reply(sample("no-id"));
+    thread("idle");
+    const auto noId = events.status();
+    reply({{"turn", {{"id", ""}}}});
+    test.expect(!events.status().active() && events.status().uncertain == noId.uncertain + 1 && events.status().started == noId.started,
+                "a missing acknowledged identity disarms without fabricating a start");
+
+    armFixture();
+    reply(sample("mismatched"));
+    thread("idle");
+    const auto ambiguity = events.status();
+    for (const auto* unrelated : {"previous", "foreign", "one-too-many"}) {
+        terminal(unrelated, "completed");
+    }
+    reply({{"turn", {{"id", "unmatched"}}}});
+    test.expect(events.status().uncertain == ambiguity.uncertain + 1 && events.status().started == ambiguity.started + 1 &&
+                    events.status().state == "suspended",
+                "excess unrelated outcomes fail closed without a guessed terminal result or another submission");
+
+    armFixture();
+    reply(sample("before-refusal"));
+    thread("idle");
+    const auto refusedBefore = events.status();
+    terminal("somebody-else", "completed");
+    const auto refusedId = requests.back().at("id");
+    sdk.receive({{"kind", "appserver"}, {"payload", protocol::jsonRpcError(refusedId, -32001, "refused")}});
+    test.expect(events.status().refused == refusedBefore.refused + 1 && events.status().started == refusedBefore.started &&
+                    events.status().completed == refusedBefore.completed && !events.status().active(),
+                "a refused start never inherits an unrelated terminal");
+
+    armFixture();
+    reply(sample("retired-generation"));
+    thread("idle");
+    const auto replaced = requests.back().at("id");
+    terminal("reused", "failed");
+    const auto lostBefore = events.status();
+    sdk.receive(protocol::providerEvent("ready", 8, 15));
+    acknowledge(replaced, "reused");
+    test.expect(events.status().uncertain == lostBefore.uncertain + 1 && events.status().started == lostBefore.started,
+                "generation loss before acknowledgement leaves exactly one uncertain submission");
+    armFixture();
+    reply(sample("new-generation"));
+    thread("idle");
+    reply({{"turn", {{"id", "reused"}}}});
+    test.expect(events.status().failed == lostBefore.failed, "unmatched evidence never crosses provider generations");
+    terminal("reused", "completed");
+    test.expect(events.status().completed == lostBefore.completed + 1, "new generation correlates its own actual outcome");
+    events.disable();
+
+    const auto classifySample = fixture.classify;
     std::vector<int> checks;
     fixture.prepare = [&, n = 0](bool, Source::Call, Source::Ready done) mutable {
         checks.push_back(++n);
@@ -560,6 +779,8 @@ int main(int argc, char** argv) {
     events.disable();
     thread("idle");
 
+    fixture.prepare = {};
+    fixture.classify = classifySample;
     binding.policy = "context";
     binding.maxAgeMs = 1000;
     events.enable(binding, source.reception());
@@ -577,9 +798,33 @@ int main(int argc, char** argv) {
             test.expect(events.status().dropped == dropped + 1 && events.status().state == "cooldown",
                         "expiry during thread read re-arms without submitting");
             events.disable();
-            core::SNodeC::stop();
+
+            binding.policy = "turn";
+            binding.intervalMs = 100;
+            armFixture();
+            reply(sample("early-success"));
+            thread("idle");
+            started("settled");
+            terminal("settled", "completed");
+            reply({{"turn", {{"id", "settled"}}}});
+            events.onChange([&](const auto& status, const auto*) {
+                if (status.state == "receiving") {
+                    events.onChange({});
+                    reply(sample("next"));
+                    test.expect(requests.back().at("method") == "thread/read",
+                                "next observation reaches eligibility without a second terminal");
+                    events.disable();
+                    core::SNodeC::stop();
+                }
+            });
         },
         0.15);
+    [[maybe_unused]] auto deadline = core::timer::Timer::singleshotTimer(
+        [&] {
+            test.expect(false, "terminal-first event must rearm reception");
+            core::SNodeC::stop();
+        },
+        3.0);
     core::SNodeC::start(utils::Timeval(1.0));
     return test.result();
 }
