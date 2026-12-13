@@ -140,6 +140,22 @@ int main() {
             test.expect(false, name);
         }
     };
+    run("external observation", [&] {
+        auto wire = request();
+        const std::string data = R"({"topic":"in","encoding":"base64","payload":"AP8="})";
+        wire["input"][1] = {{"type", "function_call_output"}, {"namespace", "mqtt"}, {"name", "mqtt_wait"}, {"output", data}};
+        const auto parsed = c::parseResponsesRequest(wire);
+        const auto& document = std::get<n::Document>(parsed.request.messages.at(0).content.at(0));
+        test.expect(document.source == "mqtt.mqtt_wait" && document.text == data, "external document retains its source");
+        const auto body =
+            ai::providers::anthropic::prepareRequest(parsed.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}})
+                .body;
+        const auto& block = body.at("messages").at(0).at("content").at(0);
+        test.expect(block.at("type") == "document" && block.at("source").at("data") == data &&
+                        block.at("source").at("media_type") == "text/plain" && !block.contains("tool_use_id") &&
+                        parsed.request.instructions == "Code carefully\n\nPreserve changes",
+                    "Anthropic receives external data without a fabricated tool call or changed instructions");
+    });
     run("request profile", [&] {
         const auto parsed = c::parseResponsesRequest(request());
         test.expect(parsed.request.instructions == "Code carefully\n\nPreserve changes", "leading developer instructions preserved");
@@ -181,6 +197,9 @@ int main() {
         cases.push_back(bad);
         bad = request();
         bad["input"].push_back({{"type", "function_call_output"}, {"call_id", "missing"}, {"output", "text"}});
+        cases.push_back(bad);
+        bad = request();
+        bad["input"].push_back({{"type", "function_call_output"}, {"output", "unattributed"}});
         cases.push_back(bad);
         bad = request();
         bad["text"] = {{"format", {{"type", "json_schema"}}}};

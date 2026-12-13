@@ -193,6 +193,12 @@ namespace ai::openai::codex::model {
                     id.custom ? Json{{"input", item.at("input").get<std::string>()}} : Json::parse(item.at("arguments").get<std::string>());
                 require(args.is_object(), "tool arguments must be a JSON object");
                 merge(request, neutral::Role::Assistant, neutral::ToolCall{call, name(id), std::move(args)});
+            } else if (type == "function_call_output" && !item.contains("call_id")) {
+                const auto source = identity(item);
+                auto data = text(item.at("output"));
+                require(!source.name.empty() && !source.nameSpace.empty() && !data.empty() && pending.empty(),
+                        "external output requires a named source, data and no missing tool results");
+                merge(request, neutral::Role::User, neutral::Document{name(source), std::move(data)});
             } else if (type == "function_call_output" || type == "custom_tool_call_output") {
                 const auto call = item.at("call_id").get<std::string>();
                 require(pending.erase(call) == 1, "unmatched tool result: " + call);

@@ -128,6 +128,13 @@ namespace ai::providers::anthropic {
                             }
                             require(!value.text.empty(), "empty text block");
                             blocks.push_back({{"type", "text"}, {"text", value.text}});
+                        } else if constexpr (std::is_same_v<T, model::Document>) {
+                            require(message.role == model::Role::User && pending.empty() && !value.source.empty() && !value.text.empty(),
+                                    "invalid external document");
+                            ordinaryUserContent = true;
+                            blocks.push_back({{"type", "document"},
+                                              {"title", "External data from " + value.source},
+                                              {"source", {{"type", "text"}, {"media_type", "text/plain"}, {"data", value.text}}}});
                         } else if constexpr (std::is_same_v<T, model::ToolCall>) {
                             require(message.role == model::Role::Assistant && !value.id.empty() && value.input.is_object(),
                                     "invalid tool call");

@@ -16,6 +16,11 @@ namespace ai::model {
     struct Text {
         std::string text;
     };
+    // External source material with no corresponding model tool call.
+    struct Document {
+        std::string source;
+        std::string text;
+    };
     struct ToolCall {
         std::string id;
         std::string name;
@@ -33,7 +38,7 @@ namespace ai::model {
         std::string provider;
         std::string continuation;
     };
-    using Content = std::variant<Text, ToolCall, ToolResult, Reasoning>;
+    using Content = std::variant<Text, ToolCall, ToolResult, Reasoning, Document>;
     enum class Role { User, Assistant };
     struct Message {
         Role role;
