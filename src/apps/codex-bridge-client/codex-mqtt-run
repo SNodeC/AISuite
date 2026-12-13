@@ -71,8 +71,18 @@ check_services() {
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
-trap 'stop=yes' USR1
-trap 'restart=yes' USR2
+# Stop immediately even in the gap between a readiness read and wait -n.
+# Keep the decision until USR2, including across assignment of a new child PID.
+stop_controller() {
+    stop=yes restart=
+    if [[ -n $client ]]; then
+        stop_owned "$client"
+        client=
+        echo "controller stopped" >&2
+    fi
+}
+trap stop_controller USR1
+trap 'stop=; restart=yes' USR2
 mkfifo -- "$commands" || fail "command path occupied"
 if ! mkfifo -- "$ready"; then
     rm -f -- "$commands"
@@ -115,13 +125,16 @@ start_controller() {
     codex-bridge-client --config-file "$PWD/client.conf" --daemonize=false codex-client --events --event-ready-fd 3 \
         <>"$commands" 3>&7 7>&- 9<&- &
     client=$!
+    if [[ -n $stop ]]; then
+        stop_controller
+    fi
     until [[ -z $client ]] || { read -r -t 0.2 signal <&7 && [[ $signal == ready ]]; }; do
         check_services
-        if ! kill -0 "$client" 2>/dev/null; then
+        if [[ -n $client ]] && ! kill -0 "$client" 2>/dev/null; then
             wait "$client" || result=$?
             echo "controller exited before readiness ($result)" >&2
             client=
-        elif (( SECONDS >= deadline )); then
+        elif [[ -n $client ]] && (( SECONDS >= deadline )); then
             echo "controller readiness timed out" >&2
             stop_owned "$client"
             client=
@@ -131,24 +144,21 @@ start_controller() {
     if [[ -n $client ]]; then
         echo "controller ready" >&2
     fi
-    [[ -n $client ]]
+    [[ -n $client$stop$restart ]]
 }
-start_controller || fail "initial controller startup failed"
+[[ -n $stop ]] || start_controller || fail "initial controller startup failed"
 while [[ -n $mqtt$bridge$client ]]; do
-    if [[ -n $stop && -n $client ]]; then
-        stop_owned "$client"
-        client=
-        echo "controller stopped" >&2
-    fi
-    stop=
-    if [[ -n $restart && -z $client ]]; then
-        if ! start_controller; then
+    if [[ -n $restart ]]; then
+        restart=
+        if [[ -z $client$stop ]] && ! start_controller; then
             echo "controller restart failed, services retained for handover" >&2
         fi
     fi
-    restart=
     result=0
-    wait -n -p ended || result=$?
+    unset ended
+    if [[ -z $restart ]]; then
+        wait -n -p ended || result=$?
+    fi
     if [[ -n ${ended:-} ]]; then
         case $ended in
             "$mqtt") mqtt=; fail "mqttmcp exited ($result)" ;;
