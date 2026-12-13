@@ -100,18 +100,10 @@ namespace ai::openai::codex::frontend {
     bool CodexBridge::sendRawJson(const nlohmann::json& appServerMessage) {
         const auto kind = protocol::classifyStrictJsonRpc(appServerMessage);
         const auto id = protocol::jsonRpcIdKey(appServerMessage);
-        bool sent = false;
-        if (kind == protocol::JsonRpcKind::Request) {
-            if (id && !observationMessage(appServerMessage) && pending_.try_emplace(*id).second) {
-                sent = sendAppServerMessage(appServerMessage);
-                if (!sent) {
-                    pending_.erase(*id);
-                }
-            }
-        } else if (kind != protocol::JsonRpcKind::Invalid) {
-            sent = sendAppServerMessage(appServerMessage);
-        }
-        return sent;
+        const bool admitted = kind == protocol::JsonRpcKind::Request
+                                  ? id && !observationMessage(appServerMessage) && pending_.try_emplace(*id).second
+                                  : kind != protocol::JsonRpcKind::Invalid;
+        return admitted && sendAppServerMessage(appServerMessage);
     }
 
     void CodexBridge::onRawJson(RawHandler handler) {
@@ -209,11 +201,7 @@ namespace ai::openai::codex::frontend {
                 message["params"] = std::move(*params);
             }
             pending_.emplace(key, std::move(request));
-            if (!sendAppServerMessage(message)) {
-                if (auto failed = pending_.extract(key)) {
-                    failed.mapped().complete(protocol::jsonRpcError(id, -32020, "frontend bridge transport rejected request"));
-                }
-            }
+            sendAppServerMessage(message);
         }
         return id;
     }
@@ -263,9 +251,17 @@ namespace ai::openai::codex::frontend {
                 }
             }
         }
+        const auto grant = observations_.epoch_;
         const bool sent = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});
-        if (sent && !observation) {
-            if (request) {
+        if (!sent && request) {
+            if (auto failed = pending_.extract(*protocol::jsonRpcIdKey(message))) {
+                if (!observation && failed.mapped().conversation == observations_.status().binding.conversation) {
+                    observations_.disposition();
+                }
+                failed.mapped().complete(protocol::jsonRpcError(message.at("id"), -32020, "frontend bridge transport rejected request"));
+            }
+        } else if (sent && !observation) {
+            if (request && grant == observations_.epoch_) {
                 observations_.submitting(message);
             }
             if (const auto raw = rawHandler_) {

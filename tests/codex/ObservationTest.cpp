@@ -18,12 +18,13 @@ int main(int argc, char** argv) {
     std::vector<Json> requests;
     std::string presented;
     bool writable = true;
-    codex::frontend::CodexBridge sdk([&](const Json& envelope) {
+    const auto send = [&](const Json& envelope) {
         if (writable && envelope.at("kind") == "appserver") {
             requests.push_back(envelope.at("payload"));
         }
         return writable;
-    });
+    };
+    codex::frontend::CodexBridge sdk(send);
     sdk.onRawJson([&](auto, const Json& message) {
         presented += message.dump();
     });
@@ -565,6 +566,204 @@ int main(int argc, char** argv) {
     test.expect(!sdk.sendRawJson(ambiguous) && requests.size() == count, "ambiguous turn is never handed off");
     respond(rawWait, sample("admission"));
     checkRead(count);
+
+    binding.policy = "context";
+    const auto finishRead = [&](std::size_t before, const std::string& scenario) {
+        const bool reading = requests.size() == before + 1 && requests.back().at("method") == "thread/read";
+        test.expect(reading, scenario + " reaches one fresh eligibility read");
+        if (reading) {
+            thread("idle");
+            test.expect(requests.back().at("method") == "thread/inject_items", scenario + " releases the held observation");
+            if (requests.back().at("method") == "thread/inject_items") {
+                reply(Json::object());
+            }
+        }
+        events.disable();
+    };
+
+    for (bool resume : {false, true}) {
+        for (const std::string snapshot : {"active", "idle"}) {
+            events.enable(binding, fixture);
+            if (resume) {
+                events.suspend();
+                events.resume();
+                thread("active");
+                test.expect(requests.back().at("method") == "thread/read", "resume drains the retired resolution before reading");
+            }
+            const auto resolution = requests.back().at("id");
+            const auto user = ordinaryStart();
+            started("settling");
+            terminal("settling", "completed");
+            activity("idle");
+            respond(resolution, {{"thread", {{"id", "alpha"}, {"status", {{"type", snapshot}}}}}});
+            reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+            count = requests.size();
+            reply(sample("snapshot"));
+            test.expect(requests.size() == count, "terminal and read cannot settle an outstanding ordinary submission");
+            acknowledge(user, "settling");
+            finishRead(count, (resume ? "resumed " : "initial ") + snapshot + " snapshot after terminal and idle");
+        }
+    }
+
+    for (const std::string stage : {"resolution", "eligibility"}) {
+        for (const std::string change : {"idle", "active", "terminal", "unrelated", "later"}) {
+            const bool initial = stage == "resolution";
+            if (initial) {
+                events.enable(binding, fixture);
+            } else {
+                armFixture();
+                reply(sample("awaiting recheck"));
+            }
+            const auto name = stage + " " + change;
+            if (change == "active" || change == "idle") {
+                activity(change);
+            } else if (change == "terminal") {
+                started("ended");
+                terminal("ended", "completed");
+            } else if (change == "unrelated") {
+                otherThread("ended");
+            }
+            count = requests.size();
+            thread(change == "active" ? "idle" : "active");
+            if (initial) {
+                reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+                count = requests.size();
+                reply(sample("after resolution"));
+            }
+            if (change == "active" || change == "unrelated" || change == "later") {
+                test.expect(requests.size() == count && events.status().state == "deferred", name + " preserves real activity");
+                activity("idle");
+            }
+            finishRead(count, name);
+        }
+    }
+
+    for (bool loading : {true, false}) {
+        events.enable(binding, fixture);
+        if (loading) {
+            thread("notLoaded");
+            test.expect(requests.back().at("method") == "thread/resume", "resolving an unloaded thread requests its exact ID");
+        }
+        started("loaded");
+        terminal("loaded", "completed");
+        activity("idle");
+        count = requests.size();
+        thread(loading ? "active" : "notLoaded");
+        test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read",
+                    "a superseded loading snapshot requires a fresh read before discovery");
+        events.disable();
+        if (requests.size() > count) {
+            thread("idle");
+        }
+    }
+
+    armFixture();
+    reply(sample("during eligibility"));
+    started("during eligibility");
+    activity("idle");
+    count = requests.size();
+    thread("idle");
+    test.expect(requests.size() == count, "idle snapshot and status cannot clear a newer named live turn");
+    terminal("during eligibility", "completed");
+    finishRead(count, "newer identified turn");
+
+    const Json interrupt{
+        {"jsonrpc", "2.0"}, {"id", 321}, {"method", "turn/interrupt"}, {"params", {{"threadId", "alpha"}, {"turnId", "interrupted"}}}};
+    for (const std::string phase : {"before", "during", "ack-first", "ack-last", "after", "refused", "retired-refusal", "overlap"}) {
+        for (bool raw : {false, true}) {
+            armFixture();
+            started("interrupted");
+            const auto wait = requests.back().at("id");
+            if (phase == "before") {
+                terminal("interrupted", "completed");
+            } else {
+                reply(sample("before interrupt"));
+            }
+            const bool accept = phase != "refused" && phase != "retired-refusal";
+            const bool synchronous = phase == "ack-first" || phase == "ack-last";
+            const auto scenario = (raw ? "raw " : "typed ") + phase;
+            int responses = 0;
+            count = requests.size();
+            sdk.setSender([&](const Json& envelope) {
+                const auto message = envelope.at("payload");
+                const bool interrupting = message.at("method") == "turn/interrupt";
+                if (interrupting) {
+                    if (phase == "ack-first") {
+                        respond(message.at("id"), Json::object());
+                    }
+                    if (phase == "overlap") {
+                        started("independent");
+                    }
+                    if (synchronous || phase == "during" || phase == "retired-refusal" || phase == "overlap") {
+                        terminal("interrupted", "interrupted");
+                    }
+                    if (phase == "ack-last") {
+                        respond(message.at("id"), Json::object());
+                    }
+                } else {
+                    requests.push_back(message);
+                }
+                return !interrupting || accept;
+            });
+            Json id = interrupt.at("id");
+            if (raw) {
+                test.expect(sdk.sendRawJson(interrupt) == accept, scenario + " reports the sender decision");
+            } else {
+                id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), [&](auto& response) {
+                    ++responses;
+                    test.expect(static_cast<bool>(response) == accept, scenario + " delivers the actual transport result");
+                });
+            }
+            sdk.setSender(send);
+            if (phase == "before") {
+                respond(wait, sample("after terminal"));
+            }
+            if (accept && !synchronous) {
+                test.expect(requests.size() == count, scenario + " remains coordinated until acknowledgement");
+                respond(id, Json::object());
+            }
+            if (phase == "after" || phase == "refused" || phase == "overlap") {
+                test.expect(requests.size() == count, scenario + " cannot retire a live turn");
+                terminal(phase == "overlap" ? "independent" : "interrupted", "completed");
+            }
+            test.expect(responses == (raw ? 0 : 1), scenario + " completes once");
+            finishRead(count, scenario);
+        }
+    }
+
+    armFixture();
+    reply(sample("deferred elsewhere"));
+    thread("active");
+    count = requests.size();
+    auto foreign = interrupt;
+    foreign["params"]["threadId"] = "beta";
+    writable = false;
+    test.expect(!sdk.sendRawJson(foreign), "unrelated transport refuses");
+    writable = true;
+    test.expect(events.status().state == "deferred" && requests.size() == count, "unrelated refusal cannot reconsider deferred data");
+    activity("idle");
+    finishRead(count, "unrelated refusal");
+
+    armFixture();
+    const auto oldWait = requests.back().at("id");
+    sdk.setSender([&](const Json& envelope) {
+        if (envelope.at("payload").at("method") == "turn/interrupt") {
+            events.disable();
+            events.enable(binding, fixture);
+        } else {
+            requests.push_back(envelope.at("payload"));
+        }
+        return true;
+    });
+    test.expect(sdk.sendRawJson(interrupt), "grant replaced during accepted handoff");
+    respond(321, Json::object());
+    respond(oldWait, sample("withdrawn"));
+    thread("idle");
+    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+    count = requests.size();
+    reply(sample("replacement"));
+    finishRead(count, "an older interrupt cannot mark a replacement as cancelling");
+    sdk.setSender(send);
 
     binding.policy = "turn";
     armFixture();

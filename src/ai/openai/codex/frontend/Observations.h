@@ -85,6 +85,7 @@ namespace ai::openai::codex::frontend {
         std::uint64_t generation_ = 0;
         enum class Pending { None, Request, Creation };
         Pending pending_ = Pending::None;
+        std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
         std::string eventTurn_;
         std::string eventConversation_;

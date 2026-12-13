@@ -69,6 +69,7 @@ namespace ai::openai::codex::frontend {
                 held_.reset();
             }
             turns_.clear();
+            activityRevision_ = 0;
             threadActive_ = false;
             status_.state = disabled ? "disabled" : "suspended";
             status_.reason = std::move(reason);
@@ -149,12 +150,10 @@ namespace ai::openai::codex::frontend {
                     }
                     const bool current = epoch == epoch_ && authorized();
                     // A submitted operation can settle after revocation. Only its grant may rearm.
-                    if constexpr (submission) {
-                        if (response) {
-                            callback(response, current);
-                        } else if (!current && !lost) {
-                            ++status_.refused;
-                        }
+                    if (std::is_same_v<Operation, ThreadInjectItems> && response) {
+                        ++status_.inserted;
+                    } else if (submission && !response && !current && !lost) {
+                        ++status_.refused;
                     }
                     if (!current) {
                         // A disarmed creation still has an identity. Never silently retry it on resume.
@@ -181,7 +180,9 @@ namespace ai::openai::codex::frontend {
                         refuse(lost                               ? "transport failure, outcome uncertain"
                                : code == -32020 || code == -32021 ? "local transport refused request"
                                                                   : std::string(Operation::method) + " refused");
-                    } else if constexpr (!submission) {
+                    } else if constexpr (submission) {
+                        rearm();
+                    } else {
                         try {
                             if constexpr (std::is_same_v<Operation, McpServerToolCall>) {
                                 if (response.isError().value_or(false) || !response.structuredContent().is_object()) {
@@ -221,25 +222,31 @@ namespace ai::openai::codex::frontend {
                 }
             });
         } else if (epoch == epoch_) {
-            request<ThreadRead>({{"threadId", b.conversation}}, [this](const Json& result) {
+            request<ThreadRead>({{"threadId", b.conversation}}, [this, revision = activityRevision_](const Json& result) {
                 const auto& thread = result.at("thread");
                 const auto& type = thread.at("status").at("type");
-                if (thread.at("id") != status_.binding.conversation || thread.value("archived", false)) {
+                if (thread.at("id") != status_.binding.conversation || thread.value("archived", false) ||
+                    (type != "notLoaded" && type != "idle" && type != "active")) {
                     refuse("conversation unavailable");
+                } else if (type == "notLoaded" && revision != activityRevision_) {
+                    begin();
                 } else if (type == "notLoaded") {
-                    request<ThreadResume>({{"threadId", status_.binding.conversation}}, [this](const Json& resumed) {
+                    request<ThreadResume>({{"threadId", status_.binding.conversation}}, [this, revision](const Json& resumed) {
                         const auto& loaded = resumed.at("thread");
-                        if (loaded.at("id") == status_.binding.conversation && loaded.at("status").at("type") == "idle") {
+                        const bool match = loaded.at("id") == status_.binding.conversation;
+                        if (match && loaded.at("status").at("type") == "idle") {
                             discover();
+                        } else if (match && revision != activityRevision_ && loaded.at("status").at("type") == "active") {
+                            begin();
                         } else {
                             refuse("conversation could not be resumed idle");
                         }
                     });
-                } else if (type == "idle" || type == "active") {
-                    threadActive_ = threadActive_ || type == "active";
-                    discover();
                 } else {
-                    refuse("conversation unavailable");
+                    if (revision == activityRevision_) {
+                        threadActive_ = type == "active";
+                    }
+                    discover();
                 }
             });
         }
@@ -376,15 +383,17 @@ namespace ai::openai::codex::frontend {
                 defer();
             } else {
                 // A fresh read also covers a turn submitted before this binding was enabled.
-                request<ThreadRead>({{"threadId", status_.binding.conversation}}, [this](const Json& result) {
+                request<ThreadRead>({{"threadId", status_.binding.conversation}}, [this, revision = activityRevision_](const Json& result) {
                     const auto& thread = result.at("thread");
                     const auto& type = thread.at("status").at("type");
                     if (thread.at("id") != status_.binding.conversation || (type != "idle" && type != "active")) {
                         refuse("conversation unavailable");
                     } else if (!held_) {
                         rearm();
-                    } else if (type == "active" || busy()) {
+                    } else if (busy() || (type == "active" && revision == activityRevision_)) {
                         defer();
+                    } else if (type == "active") {
+                        disposition();
                     } else {
                         submit();
                     }
@@ -419,20 +428,9 @@ namespace ai::openai::codex::frontend {
             Json output{{"namespace", source_->server}, {"name", source_->operation}, {"output", observation.content}};
             if (b.policy == "context") {
                 output["type"] = "function_call_output";
-                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}},
-                                           [this](const auto&, bool current) {
-                                               ++status_.inserted;
-                                               if (current) {
-                                                   rearm();
-                                               }
-                                           });
+                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}}, nullptr);
             } else {
-                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}},
-                                   [this](const auto&, bool current) {
-                                       if (current) {
-                                           rearm();
-                                       }
-                                   });
+                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}}, nullptr);
             }
         }
     }
@@ -462,7 +460,11 @@ namespace ai::openai::codex::frontend {
             params->value("threadId", Json()) == status_.binding.conversation) {
             const auto& method = message.at("method");
             if (method == "turn/interrupt") {
-                turns_[params->value("turnId", "")] = true;
+                const auto id = params->value("turnId", "");
+                // Only before the first lifecycle event can the interrupt itself identify an unobserved turn.
+                if (turns_.contains(id) || (turns_.empty() && activityRevision_ == 0)) {
+                    turns_[id] = true;
+                }
             } else if (method == "thread/archive" || method == "thread/unsubscribe") {
                 invalidate("conversation closing");
             }
@@ -501,15 +503,13 @@ namespace ai::openai::codex::frontend {
                         eventConversation_ = conversation;
                     }
                 }
-                if (current && !resolved) {
-                    if (early->overflow) {
-                        invalidate("turn ordering uncertain");
-                    } else {
-                        turns_.try_emplace(name, false);
-                    }
-                } else if (current) {
+                if (current && resolved) {
                     turns_.erase(name);
                     disposition();
+                } else if (current && early->overflow) {
+                    invalidate("turn ordering uncertain");
+                } else if (current) {
+                    turns_.try_emplace(name, false);
                 }
             }
         } else if (current) {
@@ -563,11 +563,13 @@ namespace ai::openai::codex::frontend {
                 if (method == "thread/closed" || method == "thread/archived") {
                     invalidate("conversation unavailable");
                 } else if (method == "turn/started" && !id.empty()) {
+                    ++activityRevision_;
                     turns_.try_emplace(id, false);
                 } else if (method == "thread/status/changed") {
                     const auto status = params->find("status");
                     const auto type = status != params->end() && status->is_object() ? status->value("type", Json()) : Json();
                     if (type == "active" || type == "idle") {
+                        ++activityRevision_;
                         threadActive_ = type == "active";
                         if (!threadActive_) {
                             disposition();
@@ -576,6 +578,7 @@ namespace ai::openai::codex::frontend {
                         invalidate("conversation unavailable");
                     }
                 } else if (terminal && (turns_.erase(id) || turns_.empty())) {
+                    ++activityRevision_;
                     threadActive_ = false;
                     disposition();
                 }
