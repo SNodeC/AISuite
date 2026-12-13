@@ -527,19 +527,17 @@ namespace ai::openai::codex::bridge {
     }
 
     void CodexBridge::reject(std::string_view connectionId, const nlohmann::json& payload, int code, std::string_view reason) {
-        // An error replying to a server request must never complete a frontend request with the same ID.
-        const auto id = protocol::jsonRpcIdKey(payload);
-        if (id && !(protocol::classifyJsonRpc(payload) == protocol::JsonRpcKind::Response &&
-                    frontendRequestKeys_.contains(std::string(connectionId) + '\n' + *id))) {
-            const auto frontend = frontends_.find(std::string(connectionId));
-            if (frontend != frontends_.end()) {
-                sendTo(connectionId,
-                       protocol::appServerEnvelope(
-                           connectionId, frontend->second.role, nextSequence(), protocol::jsonRpcError(payload["id"], code, reason)));
-                return;
-            }
+        // A server response and a frontend request have independent ID spaces, even in transit.
+        const auto frontend = frontends_.find(std::string(connectionId));
+        if (frontend != frontends_.end() && protocol::jsonRpcIdKey(payload) &&
+            protocol::classifyJsonRpc(payload) == protocol::JsonRpcKind::Request && !payload.contains("result") &&
+            !payload.contains("error")) {
+            sendTo(connectionId,
+                   protocol::appServerEnvelope(
+                       connectionId, frontend->second.role, nextSequence(), protocol::jsonRpcError(payload["id"], code, reason)));
+        } else {
+            emitDiagnostic("frontend-message-rejected", reason, connectionId, {{"errorCode", code}});
         }
-        emitDiagnostic("frontend-message-rejected", reason, connectionId, {{"errorCode", code}});
     }
 
     void CodexBridge::emitDiagnostic(std::string_view code,

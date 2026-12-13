@@ -111,7 +111,7 @@ Every new provider generation performs exactly one app-server `initialize`/`init
 
 Provider disconnect completes every outstanding local and forwarded callback exactly once, clears only ephemeral request ownership, increments generation on the next connection, and emits bounded lifecycle diagnostics. It does not retain or rebuild app-server domain data.
 
-App-server requests create only transient response-ownership records. A normal response, frontend disconnect, provider disconnect, or matching `serverRequest/resolved` notification retires that ownership exactly once. The resolution notification is still forwarded unchanged. This accounting is routing state, not a retained pending-request model or Codex-domain cache.
+App-server requests create only transient response-ownership records. A normal response, frontend disconnect, provider disconnect, or matching `serverRequest/resolved` notification retires that ownership exactly once. The resolution notification is still forwarded unchanged. A refused response produces a private `bridge.diagnostic` with code `frontend-message-rejected` and `details.errorCode`. Only a frontend request can receive a correlated rejection. The two directions may use identical IDs, including while messages are in transit. This accounting is routing state, not a retained pending-request model or Codex-domain cache.
 
 ### Frontend listeners
 

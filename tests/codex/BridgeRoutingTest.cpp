@@ -6,6 +6,7 @@
 #include "TestHarness.h"
 #include "ai/openai/codex/bridge/CodexBridge.h"
 #include "ai/openai/codex/bridge/Endpoint.h"
+#include "ai/openai/codex/frontend/CodexBridge.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
 #include <algorithm>
@@ -78,6 +79,59 @@ namespace {
 
     nlohmann::json envelope(nlohmann::json payload) {
         return {{"kind", "appserver"}, {"payload", std::move(payload)}};
+    }
+
+    bool diagnostic(const nlohmann::json& message, int code) {
+        return message.value("kind", "") == "bridge.diagnostic" && message.value("code", "") == "frontend-message-rejected" &&
+               !message.contains("payload") && message.at("details").at("errorCode") == code;
+    }
+
+    void responseDirection(tests::codex::TestHarness& test) {
+        using Json = nlohmann::json;
+        namespace codex = ai::openai::codex;
+        bridge::CodexBridge router;
+        Provider provider;
+        router.setAppServer(&provider);
+        router.appServerConnected();
+        router.setAppServerReady();
+        Frontend peer("direction");
+        const auto connection = router.registerFrontend(peer);
+        Json queued;
+        codex::frontend::CodexBridge sdk([&](const Json& message) {
+            queued = message;
+            return true;
+        });
+        sdk.receive(codex::protocol::connectionEvent("opened", connection, codex::protocol::Role::Controller, 1));
+        sdk.receive(codex::protocol::providerEvent("ready", 1, 2));
+        int completions = 0;
+        const auto id = sdk.threadList(codex::generated::v2::ThreadListParams(Json::object()), [&](auto& response) {
+            ++completions;
+            test.expect(response && response.getPayload().at("data").empty(), "only the provider read may complete the typed call");
+        });
+        const Json refused = envelope({{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -1}, {"message", "unmatched"}}}});
+        router.receiveFromFrontend(connection, refused);
+        const auto delayed = peer.messages.back();
+        test.expect(diagnostic(delayed, -32004), "response refusal is diagnostic even before request admission");
+        router.receiveFromFrontend(connection, queued);
+        const auto upstream = provider.messages.back().at("id");
+        sdk.receive(delayed);
+        router.receiveFromFrontend(connection, refused);
+        sdk.receive(peer.messages.back());
+        test.expect(completions == 0 && diagnostic(peer.messages.back(), -32004), "neither queued nor immediate refusal consumes the read");
+        router.receiveFromAppServer({{"id", upstream}, {"result", {{"data", Json::array()}}}});
+        sdk.receive(peer.messages.back());
+        test.expect(completions == 1, "legitimate read settles exactly once");
+        router.receiveFromFrontend(connection, refused);
+        test.expect(diagnostic(peer.messages.back(), -32004), "retired request IDs do not change response refusal direction");
+
+        router.receiveFromAppServer({{"id", id}, {"method", "item/commandExecution/requestApproval"}, {"params", Json::object()}});
+        provider.acceptWrites = false;
+        router.receiveFromFrontend(connection, refused);
+        test.expect(diagnostic(peer.messages.back(), -32005), "a rejected upstream response write also stays diagnostic");
+        router.receiveFromFrontend(connection, envelope({{"id", id}, {"result", true}}));
+        test.expect(diagnostic(peer.messages.back(), -32600), "a response missing its protocol version stays diagnostic");
+        router.receiveFromFrontend(connection, envelope({{"jsonrpc", "2.0"}, {"id", id}, {"method", "thread/list"}, {"result", true}}));
+        test.expect(diagnostic(peer.messages.back(), -32600), "an ambiguous payload cannot claim either request direction");
     }
 
     void protocolRouting(tests::codex::TestHarness& test) {
@@ -388,6 +442,7 @@ int main() {
     tests::codex::TestHarness test;
     protocolRouting(test);
     requestLifecycleRouting(test);
+    responseDirection(test);
     bridge::CodexBridge router;
     Provider provider;
     router.setAppServer(&provider);
@@ -489,8 +544,7 @@ int main() {
     const std::string replacementId = router.registerFrontend(replacement);
     const std::size_t messagesBeforeStaleResponse = provider.messages.size();
     router.receiveFromFrontend(replacementId, envelope({{"jsonrpc", "2.0"}, {"id", "approval-2"}, {"result", {{"decision", "accept"}}}}));
-    test.expect(provider.messages.size() == messagesBeforeStaleResponse && replacement.lastPayload() != nullptr &&
-                    replacement.lastPayload()->at("error").at("code") == -32004,
+    test.expect(provider.messages.size() == messagesBeforeStaleResponse && diagnostic(replacement.messages.back(), -32004),
                 "a replacement controller cannot answer the retired server request");
 
     router.receiveFromAppServer({{"jsonrpc", "2.0"},
@@ -513,8 +567,7 @@ int main() {
     test.expect(replacement.lastPayload() != nullptr && replacement.lastPayload()->at("method") == "serverRequest/resolved",
                 "provider-side server-request resolution is forwarded to the controller");
     router.receiveFromFrontend(replacementId, envelope({{"jsonrpc", "2.0"}, {"id", "approval-3"}, {"result", {{"decision", "accept"}}}}));
-    test.expect(provider.messages.size() == messagesBeforeProviderResolution && replacement.lastPayload() != nullptr &&
-                    replacement.lastPayload()->at("error").at("code") == -32004,
+    test.expect(provider.messages.size() == messagesBeforeProviderResolution && diagnostic(replacement.messages.back(), -32004),
                 "provider-side resolution retires frontend response ownership");
 
     router.receiveFromAppServer({{"jsonrpc", "2.0"},
