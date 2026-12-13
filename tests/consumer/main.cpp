@@ -1,3 +1,4 @@
+#include <ai/openai/codex/frontend/CodexBridge.h>
 #include <ai/openai/codex/protocol/JsonLineFramer.h>
 
 #include <nlohmann/json.hpp>
@@ -15,5 +16,6 @@ int main() {
         [&failed](const std::string&) {
             failed = true;
         });
-    return received && !failed ? 0 : 1;
+    ai::openai::codex::frontend::CodexBridge sdk({});
+    return received && !failed && sdk.observations().status().state == "disabled" ? 0 : 1;
 }

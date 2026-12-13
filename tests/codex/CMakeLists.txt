@@ -14,13 +14,15 @@ endif()
 
 add_executable(CodexJsonLineFramerTest JsonLineFramerTest.cpp)
 add_executable(CodexFrontendSdkTest FrontendSdkTest.cpp)
+add_executable(CodexObservationTest ObservationTest.cpp)
 add_executable(CodexBridgeRoutingTest BridgeRoutingTest.cpp)
 add_executable(CodexFakeStdioAppServer FakeStdioAppServer.cpp)
 add_executable(CodexStdioProviderAcceptanceTest
                StdioProviderAcceptanceTest.cpp)
 
 foreach(target IN ITEMS CodexJsonLineFramerTest CodexFrontendSdkTest
-                        CodexBridgeRoutingTest)
+                        CodexObservationTest CodexBridgeRoutingTest
+)
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${target} PRIVATE AISuite::OpenAICodex)
@@ -36,6 +38,7 @@ target_link_libraries(CodexStdioProviderAcceptanceTest
 
 add_test(NAME CodexJsonLineFramerTest COMMAND CodexJsonLineFramerTest)
 add_test(NAME CodexFrontendSdkTest COMMAND CodexFrontendSdkTest)
+add_test(NAME CodexObservationTest COMMAND CodexObservationTest)
 add_test(NAME CodexBridgeRoutingTest COMMAND CodexBridgeRoutingTest)
 add_test(
     NAME CodexProvider_stdio
@@ -44,8 +47,8 @@ add_test(
 )
 
 set_tests_properties(
-    CodexJsonLineFramerTest CodexFrontendSdkTest CodexBridgeRoutingTest
-    PROPERTIES LABELS "codex;focused" TIMEOUT 5
+    CodexJsonLineFramerTest CodexFrontendSdkTest CodexObservationTest
+    CodexBridgeRoutingTest PROPERTIES LABELS "codex;focused" TIMEOUT 5
 )
 set_tests_properties(
     CodexProvider_stdio

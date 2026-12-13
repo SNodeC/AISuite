@@ -8,6 +8,6 @@ target_include_directories(
               "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/aisuite>"
 )
 install(TARGETS ai-agent EXPORT AISuiteTargets)
-install(FILES Runtime.h Agent.h
+install(FILES Runtime.h Agent.h Observation.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/aisuite/ai/agent
 )

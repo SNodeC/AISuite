@@ -5,6 +5,7 @@
 #ifndef AI_OPENAI_CODEX_FRONTEND_CODEXBRIDGE_H
 #define AI_OPENAI_CODEX_FRONTEND_CODEXBRIDGE_H
 
+#include "ai/openai/codex/frontend/Observations.h"
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
@@ -34,6 +35,7 @@ namespace ai::openai::codex::frontend {
 
         explicit CodexBridge(Sender sender);
 
+        Observations& observations();
         void setSender(Sender sender);
 
         bool receive(const nlohmann::json& bridgeMessage);
@@ -42,16 +44,18 @@ namespace ai::openai::codex::frontend {
         void onBridgeEvent(BridgeEventHandler handler);
         void transportDisconnected(std::string_view reason);
 
-        template <typename Operation>
+        template <typename Operation, bool observation = false>
         std::string request(const typename Operation::Params& params, ResponseHandler<Operation> handler) {
-            return requestTyped(Operation::method,
-                                std::make_optional(nlohmann::json(params.getPayload())),
-                                [handler = std::move(handler)](nlohmann::json message) mutable {
-                                    typename Operation::Response response(std::move(message));
-                                    if (handler) {
-                                        handler(response);
-                                    }
-                                });
+            return requestTyped(
+                Operation::method,
+                std::make_optional(nlohmann::json(params.getPayload())),
+                [handler = std::move(handler)](nlohmann::json message) mutable {
+                    typename Operation::Response response(std::move(message));
+                    if (handler) {
+                        handler(response);
+                    }
+                },
+                observation);
         }
 
         template <typename Operation>
@@ -183,9 +187,8 @@ namespace ai::openai::codex::frontend {
         using PendingHandler = std::function<void(nlohmann::json)>;
         using EventDispatcher = std::function<void(nlohmann::json)>;
 
-        std::string requestTyped(std::string_view method,
-                                 std::optional<nlohmann::json> params,
-                                 PendingHandler handler);
+        std::string
+        requestTyped(std::string_view method, std::optional<nlohmann::json> params, PendingHandler handler, bool observation = false);
         bool sendNotification(std::string_view method, std::optional<nlohmann::json> params);
         bool sendServerResponse(const nlohmann::json& id, const nlohmann::json& result);
         bool sendServerError(const nlohmann::json& id, int code, std::string_view message, nlohmann::json data);
@@ -197,6 +200,7 @@ namespace ai::openai::codex::frontend {
         void failPending(std::string_view reason, int code) noexcept;
         std::string nextRequestId();
 
+        Observations observations_;
         Sender sender_;
         RawHandler rawHandler_;
         BridgeEventHandler bridgeEventHandler_;

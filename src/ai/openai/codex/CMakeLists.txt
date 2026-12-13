@@ -6,6 +6,8 @@ add_library(
     frontend/CodexAgent.cpp
     frontend/CodexBridge.cpp
     frontend/CodexBridge.h
+    frontend/Observations.cpp
+    frontend/Observations.h
     frontend/client/ClientConnection.cpp
     frontend/client/ClientConnection.h
     frontend/client/StreamSocketContext.cpp

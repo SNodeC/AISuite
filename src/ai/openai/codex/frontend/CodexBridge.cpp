@@ -12,8 +12,21 @@
 
 namespace ai::openai::codex::frontend {
 
+    namespace {
+        // Reserve this ID space even after failPending has removed the callback.
+        bool observationMessage(const nlohmann::json& message) {
+            const auto id = message.find("id");
+            return id != message.end() && id->is_string() && id->get_ref<const std::string&>().starts_with("observation:");
+        }
+    } // namespace
+
+    Observations& CodexBridge::observations() {
+        return observations_;
+    }
+
     CodexBridge::CodexBridge(Sender sender)
-        : sender_(std::move(sender)) {
+        : observations_(*this)
+        , sender_(std::move(sender)) {
     }
 
     void CodexBridge::setSender(Sender sender) {
@@ -29,7 +42,11 @@ namespace ai::openai::codex::frontend {
             return false;
         }
         if (*kind != "appserver") {
+            if (*kind == "bridge.connection" && connectionId_) {
+                observations_.invalidate("connection changed");
+            }
             updateBridgeState(bridgeMessage);
+            observations_.authority();
             if (bridgeEventHandler_) {
                 try {
                     bridgeEventHandler_(bridgeMessage);
@@ -44,7 +61,7 @@ namespace ai::openai::codex::frontend {
         if (payload == bridgeMessage.end() || !payload->is_object()) {
             return false;
         }
-        if (rawHandler_) {
+        if (rawHandler_ && !observationMessage(*payload)) {
             try {
                 rawHandler_(protocol::AppServerDirection::FromAppServer, *payload);
             } catch (...) {
@@ -55,6 +72,7 @@ namespace ai::openai::codex::frontend {
         const protocol::JsonRpcKind messageKind = protocol::classifyJsonRpc(*payload);
         const std::optional<std::string> id = protocol::jsonRpcIdKey(*payload);
         if (messageKind == protocol::JsonRpcKind::Response && id) {
+            observations_.submitted(*payload);
             const auto pending = pending_.find(*id);
             if (pending != pending_.end()) {
                 PendingHandler handler = std::move(pending->second);
@@ -95,6 +113,7 @@ namespace ai::openai::codex::frontend {
             return true;
         }
         if (messageKind == protocol::JsonRpcKind::Notification && method) {
+            observations_.lifecycle(*payload);
             const auto handler = serverNotificationHandlers_.find(*method);
             if (handler != serverNotificationHandlers_.end() && handler->second) {
                 EventDispatcher dispatcher = handler->second;
@@ -123,6 +142,7 @@ namespace ai::openai::codex::frontend {
     }
 
     void CodexBridge::transportDisconnected(std::string_view reason) {
+        observations_.invalidate("frontend disconnected");
         failPending(reason, -32020);
         connectionId_.reset();
         controllerConnectionId_.reset();
@@ -157,10 +177,12 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::releaseController() {
+        observations_.invalidate("controller released");
         return sendBridgeCommand({{"kind", "bridge.controller"}, {"action", "release"}});
     }
 
     bool CodexBridge::transferController(std::string targetConnectionId) {
+        observations_.invalidate("controller transfer");
         return sendBridgeCommand({{"kind", "bridge.controller"},
                                   {"action", "transfer"},
                                   {"targetConnectionId", std::move(targetConnectionId)}});
@@ -190,10 +212,9 @@ namespace ai::openai::codex::frontend {
         return providerReady_;
     }
 
-    std::string CodexBridge::requestTyped(std::string_view method,
-                                          std::optional<nlohmann::json> params,
-                                          PendingHandler handler) {
-        const std::string id = nextRequestId();
+    std::string
+    CodexBridge::requestTyped(std::string_view method, std::optional<nlohmann::json> params, PendingHandler handler, bool observation) {
+        const std::string id = (observation ? "observation:" : "") + nextRequestId();
         const std::string key = nlohmann::json(id).dump();
         nlohmann::json request{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}};
         if (params) {
@@ -257,7 +278,11 @@ namespace ai::openai::codex::frontend {
         if (!connectionId_ || !sender_ || !sender_({{"kind", "appserver"}, {"payload", message}})) {
             return false;
         }
-        if (rawHandler_) {
+        const bool observation = observationMessage(message);
+        if (!observation) {
+            observations_.submitting(message);
+        }
+        if (rawHandler_ && !observation) {
             try {
                 rawHandler_(protocol::AppServerDirection::ToAppServer, message);
             } catch (...) {
@@ -338,11 +363,13 @@ namespace ai::openai::codex::frontend {
                 return;
             }
             if (providerGeneration_ != 0 && nextGeneration > providerGeneration_) {
+                observations_.invalidate("provider changed");
                 failPending("app-server provider generation changed", -32002);
             }
             providerGeneration_ = nextGeneration;
             providerReady_ = state == "ready";
             if (state == "disconnected") {
+                observations_.invalidate("provider disconnected");
                 const std::string reason = stringMember("reason");
                 failPending(reason.empty() ? std::string_view{"app-server disconnected"}
                                            : std::string_view{reason},
