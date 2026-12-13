@@ -103,6 +103,41 @@ namespace {
         });
         sdk.receive(codex::protocol::connectionEvent("opened", connection, codex::protocol::Role::Controller, 1));
         sdk.receive(codex::protocol::providerEvent("ready", 1, 2));
+        const Json read{{"jsonrpc", "2.0"}, {"id", 42}, {"method", "thread/list"}, {"params", Json::object()}};
+        for (const Json& invalid : std::vector<Json>{
+                 {{"method", "thread/list"}, {"id", 42}},
+                 {{"jsonrpc", "1.0"}, {"id", 42}, {"method", "thread/list"}},
+                 {{"jsonrpc", "2.0"}, {"id", 42}, {"method", "thread/list"}, {"result", nullptr}},
+                 {{"jsonrpc", "2.0"}, {"id", 42}, {"method", "thread/list"}, {"error", Json::object()}},
+                 {{"jsonrpc", "2.0"}, {"id", 42}, {"params", Json::object()}, {"result", true}},
+                 {{"jsonrpc", "2.0"}, {"id", 42}, {"error", "bad"}},
+                 {{"jsonrpc", "2.0"}, {"id", 42}, {"error", Json::object()}, {"result", true}},
+                 {{"jsonrpc", "2.0"}, {"id", 42}, {"method", "thread/list"}, {"params", false}},
+                 {{"jsonrpc", "2.0"}, {"id", false}, {"result", true}},
+                 {{"jsonrpc", "2.0"}, {"method", "unrecognized"}, {"result", true}},
+             }) {
+            queued = nullptr;
+            test.expect(!sdk.sendRawJson(invalid) && queued.is_null(), "invalid raw shape cannot reach transport");
+            const auto sent = provider.messages.size();
+            router.receiveFromFrontend(connection, envelope(invalid));
+            test.expect(provider.messages.size() == sent, "router and frontend agree on inadmissible raw shapes");
+        }
+        queued = nullptr;
+        const bool admitted = sdk.sendRawJson(read);
+        test.expect(admitted && queued == envelope(read), "rejected messages reserve no request identity");
+        if (admitted) {
+            router.receiveFromFrontend(connection, queued);
+            const auto request = provider.messages.back().at("id");
+            router.receiveFromAppServer({{"id", 42}, {"method", "item/commandExecution/requestApproval"}, {"params", Json::object()}});
+            const Json answer{{"jsonrpc", "2.0"}, {"id", 42}, {"result", {{"decision", "decline"}}}};
+            test.expect(sdk.sendRawJson(answer) && !sdk.sendRawJson(read), "matching server response leaves the frontend read pending");
+            router.receiveFromFrontend(connection, queued);
+            test.expect(provider.messages.back() == answer, "valid raw response reaches its server request");
+            router.receiveFromAppServer({{"id", request}, {"result", {{"data", Json::array()}}}});
+            sdk.receive(peer.messages.back());
+            test.expect(sdk.sendRawJson(read), "only the read result releases its ID");
+            sdk.receive(envelope({{"id", 42}, {"result", Json::object()}}));
+        }
         int completions = 0;
         const auto id = sdk.threadList(codex::generated::v2::ThreadListParams(Json::object()), [&](auto& response) {
             ++completions;

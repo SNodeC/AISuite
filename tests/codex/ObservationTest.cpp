@@ -557,6 +557,15 @@ int main(int argc, char** argv) {
             thread("idle");
         }
     };
+    armFixture();
+    auto ambiguous = ordinary;
+    ambiguous["result"] = Json::object();
+    const auto rawWait = requests.back().at("id");
+    count = requests.size();
+    test.expect(!sdk.sendRawJson(ambiguous) && requests.size() == count, "ambiguous turn is never handed off");
+    respond(rawWait, sample("admission"));
+    checkRead(count);
+
     binding.policy = "turn";
     armFixture();
     const auto waiting = requests.back().at("id");

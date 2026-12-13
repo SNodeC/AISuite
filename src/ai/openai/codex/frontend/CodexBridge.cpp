@@ -98,7 +98,7 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::sendRawJson(const nlohmann::json& appServerMessage) {
-        const auto kind = protocol::classifyJsonRpc(appServerMessage);
+        const auto kind = protocol::classifyStrictJsonRpc(appServerMessage);
         const auto id = protocol::jsonRpcIdKey(appServerMessage);
         bool sent = false;
         if (kind == protocol::JsonRpcKind::Request) {

@@ -88,6 +88,24 @@ class Controller(unittest.TestCase):
         self.read("thread/list")
         self.reply(data=[])
 
+    def test_raw_envelope_admission(self):
+        self.launch("alpha")
+        invalid = [
+            {"jsonrpc": "2.0", "id": 88, "method": "turn/start", "params": {"threadId": "alpha"}, "result": None},
+            {"jsonrpc": "2.0", "id": 88, "method": "turn/start", "error": {}},
+            {"jsonrpc": "2.0", "id": 88, "params": {}, "result": {}},
+            {"id": 88, "method": "thread/list"},
+        ]
+        for message in invalid:
+            self.command("raw " + json.dumps(message))
+        self.command('raw {"jsonrpc":"2.0","id":88,"method":"thread/list","params":{}}')
+        self.read("thread/list")
+        self.assertEqual(self.request["id"], 88)
+        self.reply(data=[])
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertEqual(output.count("raw requires one valid app-server JSON-RPC message"), len(invalid))
+
     def test_disable_then_suspend_before_provider(self):
         self.launch("alpha")
         for action in ("disable", "suspend", "resume", "status"):

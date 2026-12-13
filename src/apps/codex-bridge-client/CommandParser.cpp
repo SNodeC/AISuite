@@ -226,10 +226,9 @@ namespace apps::codex_bridge_client {
                 return error("usage: raw <json-rpc-message>");
             }
             nlohmann::json message = nlohmann::json::parse(remainder, nullptr, false);
-            return !message.is_discarded() && ai::openai::codex::protocol::classifyJsonRpc(message) !=
-                    ai::openai::codex::protocol::JsonRpcKind::Invalid
-                ? ParsedCommand(RawCommand{std::move(message)})
-                : ParsedCommand(error("raw requires one valid app-server JSON-RPC message"));
+            return ai::openai::codex::protocol::classifyStrictJsonRpc(message) != ai::openai::codex::protocol::JsonRpcKind::Invalid
+                       ? ParsedCommand(RawCommand{std::move(message)})
+                       : ParsedCommand(error("raw requires one valid app-server JSON-RPC message"));
         }
         ParsedCommand command = error("unknown command; enter 'help' for available commands");
         if (name == "events") {
