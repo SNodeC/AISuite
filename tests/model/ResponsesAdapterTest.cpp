@@ -159,8 +159,7 @@ int main() {
         wire["input"].push_back({{"type", "function_call_output"}, {"namespace", "mqtt"}, {"name", "mqtt_wait"}, {"output", "next"}});
         const auto batch = c::parseResponsesRequest(wire);
         const auto native =
-            ai::providers::anthropic::prepareRequest(batch.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}})
-                .body;
+            ai::providers::anthropic::prepareRequest(batch.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}}).body;
         const auto& blocks = native.at("messages").at(0).at("content");
         test.expect(native.at("messages").size() == 1 && blocks.size() == 2 && blocks.at(0) == block &&
                         blocks.at(1).at("type") == "document" && blocks.at(1).at("source").at("data") == "next",
