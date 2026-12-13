@@ -788,6 +788,53 @@ int main(int argc, char** argv) {
     events.disable();
     thread("idle");
 
+    for (bool replace : {true, false}) {
+        for (bool asynchronous : {false, true}) {
+            for (bool malformed : {true, false}) {
+                const auto before = events.status().refused;
+                fixture.prepare = [&](bool, Source::Call call, Source::Ready) {
+                    const auto fail = [&](const Json& result) {
+                        if (replace) {
+                            events.enable(binding, source.reception());
+                        }
+                        if (malformed) {
+                            static_cast<void>(result.at("missing"));
+                        } else {
+                            throw std::runtime_error("preparation could not interpret response");
+                        }
+                    };
+                    if (asynchronous) {
+                        call("check", Json::object(), fail);
+                    } else {
+                        fail(Json::object());
+                    }
+                };
+                events.enable(binding, fixture);
+                thread("idle");
+                reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+                if (asynchronous) {
+                    test.expect(requests.back().at("params").at("tool") == "check", "source issued its preparation request");
+                    reply({{"structuredContent", Json::object()}});
+                }
+                if (replace) {
+                    test.expect(events.status().state == "checking" && events.status().refused == before,
+                                "retired exception cannot charge or disarm a replacement");
+                    thread("idle");
+                    test.expect(requests.back().at("method") == "mcpServerStatus/list", "replacement proceeds with its own discovery");
+                    events.disable();
+                    if (requests.back().at("method") == "mcpServerStatus/list") {
+                        reply(Json::object());
+                    }
+                } else {
+                    test.expect(events.status().state == "suspended" && events.status().refused == before + 1 &&
+                                    events.status().reason == "invalid observation response",
+                                "current preparation failure remains observable once");
+                    events.disable();
+                }
+            }
+        }
+    }
+
     fixture.prepare = {};
     fixture.classify = classifySample;
     binding.policy = "context";

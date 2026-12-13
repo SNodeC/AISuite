@@ -192,11 +192,13 @@ namespace ai::openai::codex::frontend {
                             } else {
                                 callback(response.getPayload());
                             }
-                        } catch (const Json::exception&) {
-                            if constexpr (creation) {
-                                ++status_.uncertain;
+                        } catch (...) {
+                            if (epoch == epoch_ && authorized()) {
+                                if constexpr (creation) {
+                                    ++status_.uncertain;
+                                }
+                                refuse("invalid observation response");
                             }
-                            refuse("invalid observation response");
                         }
                     }
                 },
