@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <nlohmann/json.hpp>
 #include <utility>
 
@@ -12,6 +13,9 @@ namespace ai::openai::codex::frontend {
     namespace {
         using Json = nlohmann::json;
         using namespace generated::client_requests;
+
+        // Qualified against both model request paths. Count the complete compact UTF-8 document.
+        constexpr std::size_t MaxDocumentBytes = 8192;
 
         std::int64_t nowMs() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -35,8 +39,13 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::changed(const agent::Observation* observation) {
-        if (receiver_) {
-            receiver_(status_, observation);
+        try {
+            if (const auto receiver = receiver_) {
+                const auto snapshot = status_;
+                receiver(snapshot, observation);
+            }
+        } catch (...) {
+            std::clog << "codex-bridge-client: observation callback failed\n";
         }
     }
 
@@ -52,15 +61,15 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::invalidate(std::string reason, bool disabled) {
-        if (status_.active() || disabled) {
+        if (status_.active() || (disabled && status_.state != "disabled") ||
+            (reason == "user" && (status_.state == "disabled" || status_.reason == "binding replaced"))) {
             ++epoch_;
             timer_.cancel();
             if (held_) {
                 ++status_.dropped;
                 held_.reset();
             }
-            eventTurn_.clear();
-            userSubmission_.clear();
+            turnId_.clear();
             activeTurn_ = false;
             cancelling_ = false;
             status_.state = disabled ? "disabled" : "suspended";
@@ -83,47 +92,81 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::resume() {
-        if (status_.state == "suspended" && status_.binding.conversation != "new") {
+        if (status_.state == "suspended" && (status_.binding.conversation != "new" || pending_ == Pending::Creation)) {
             enable(status_.binding, source_);
         }
     }
 
     void Observations::enable(agent::ObservationBinding binding, McpSource source) {
+        // Only a disarmed binding can reuse the identity of its own unfinished creation.
+        if (pending_ == Pending::Creation &&
+            (status_.active() || binding.conversation != "new" || binding.workspace != status_.binding.workspace)) {
+            pending_ = Pending::Request;
+        }
+        // The retiring receiver may synchronously replace or disarm the binding.
+        const auto next = epoch_ + 1;
         if (status_.active()) {
             invalidate("binding replaced");
-        }
-        ++epoch_;
-        generation_ = sdk_.providerGeneration();
-        status_.binding = std::move(binding);
-        source_ = std::move(source);
-        status_.state = pending_ ? "draining" : "checking";
-        status_.reason.clear();
-        if (!status_.binding.valid() || source_.server.empty() || source_.operation.empty() || !source_.arguments.is_object() ||
-            !source_.classify || !source_.decode) {
-            refuse("invalid observation binding");
-        } else if (!authorized()) {
-            refuse("ready provider and controller required");
-        } else if (pending_) {
-            changed();
         } else {
-            begin();
+            ++epoch_;
+        }
+        if (epoch_ == next) {
+            generation_ = sdk_.providerGeneration();
+            status_.binding = std::move(binding);
+            source_ = std::move(source);
+            status_.state = pending_ != Pending::None ? "draining" : "checking";
+            status_.reason.clear();
+            if (status_.binding.conversation == "new" && !status_.binding.workspace.starts_with('/')) {
+                refuse("new conversation requires a separate absolute workspace");
+            } else if (!status_.binding.valid() || source_.server.empty() || source_.operation.empty() || !source_.arguments.is_object() ||
+                       !source_.classify || !source_.decode) {
+                refuse("invalid observation binding");
+            } else if (!authorized()) {
+                refuse("ready provider and controller required");
+            } else if (pending_ != Pending::None) {
+                changed();
+            } else {
+                begin();
+            }
         }
     }
 
     template <typename Operation, typename Callback>
-    void Observations::request(Json params, Callback callback, McpSource::Classify consuming, bool consequential) {
-        if (authorized() && !pending_) {
-            pending_ = true;
-            sdk_.request<Operation, true>(
-                typename Operation::Params(std::move(params)),
-                [this, epoch = epoch_, callback = std::move(callback), consuming, consequential](typename Operation::Response& response) {
-                    pending_ = false;
+    void Observations::request(Json params, Callback callback, McpSource::Classify consuming) {
+        if (authorized() && pending_ == Pending::None) {
+            pending_ = std::is_same_v<Operation, ThreadStart> ? Pending::Creation : Pending::Request;
+            sdk_.requestTyped<Operation>(
+                std::make_optional(std::move(params)),
+                [this, epoch = epoch_, callback = std::move(callback), consuming](typename Operation::Response& response) {
+                    constexpr bool creation = std::is_same_v<Operation, ThreadStart>;
+                    constexpr bool submission = std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems>;
+                    const auto pending = std::exchange(pending_, Pending::None);
                     const auto code = response.jsonRpcErrorCode();
                     const bool lost = (code == -32020 && epoch != epoch_) || code == -32002;
-                    if ((consuming || consequential) && lost) {
+                    if ((consuming || creation || submission) && lost) {
                         ++status_.uncertain;
                     }
-                    if (epoch != epoch_ || !authorized()) {
+                    const bool current = epoch == epoch_ && authorized();
+                    // A submitted operation can settle after revocation. Only its grant may rearm.
+                    if constexpr (submission) {
+                        if (response) {
+                            callback(response, current);
+                        } else if (!current && !lost) {
+                            ++status_.refused;
+                        }
+                    }
+                    if (!current) {
+                        // A disarmed creation still has an identity. Never silently retry it on resume.
+                        if constexpr (creation) {
+                            if (pending == Pending::Creation) {
+                                const auto id = response ? response.thread().id().value_or("") : "";
+                                if (!id.empty() && id != "new") {
+                                    status_.binding.conversation = id;
+                                } else if (authorized()) {
+                                    refuse("creation unresolved");
+                                }
+                            }
+                        }
                         if (consuming && response && response.getPayload().contains("structuredContent") &&
                             consuming(response.getPayload().at("structuredContent")).document) {
                             ++status_.stale;
@@ -137,7 +180,7 @@ namespace ai::openai::codex::frontend {
                         refuse(lost                               ? "transport failure, outcome uncertain"
                                : code == -32020 || code == -32021 ? "local transport refused request"
                                                                   : std::string(Operation::method) + " refused");
-                    } else {
+                    } else if constexpr (!submission) {
                         try {
                             if constexpr (std::is_same_v<Operation, McpServerToolCall>) {
                                 if (response.isError().value_or(false) || !response.structuredContent().is_object()) {
@@ -149,34 +192,32 @@ namespace ai::openai::codex::frontend {
                                 callback(response.getPayload());
                             }
                         } catch (const Json::exception&) {
-                            if (consequential) {
+                            if constexpr (creation) {
                                 ++status_.uncertain;
                             }
                             refuse("invalid observation response");
                         }
                     }
-                });
+                },
+                true);
         }
     }
 
     void Observations::begin() {
         status_.state = "checking";
+        const auto epoch = epoch_;
         changed();
-        auto& b = status_.binding;
-        if (b.conversation == "new") {
-            request<ThreadStart>(
-                Json::object(),
-                [this](const Json& result) {
-                    status_.binding.conversation = result.at("thread").at("id").get<std::string>();
-                    if (!status_.binding.valid() || status_.binding.conversation == "new") {
-                        refuse("missing conversation");
-                    } else {
-                        discover();
-                    }
-                },
-                nullptr,
-                true);
-        } else {
+        const auto& b = status_.binding;
+        if (epoch == epoch_ && b.conversation == "new") {
+            request<ThreadStart>({{"cwd", b.workspace}}, [this](const Json& result) {
+                status_.binding.conversation = result.at("thread").at("id").get<std::string>();
+                if (!status_.binding.valid() || status_.binding.conversation == "new") {
+                    refuse("missing conversation");
+                } else {
+                    discover();
+                }
+            });
+        } else if (epoch == epoch_) {
             request<ThreadRead>({{"threadId", b.conversation}}, [this](const Json& result) {
                 const auto& thread = result.at("thread");
                 const auto& type = thread.at("status").at("type");
@@ -192,7 +233,7 @@ namespace ai::openai::codex::frontend {
                         }
                     });
                 } else if (type == "idle" || type == "active") {
-                    activeTurn_ = type == "active";
+                    activeTurn_ = activeTurn_ || type == "active";
                     discover();
                 } else {
                     refuse("conversation unavailable");
@@ -242,7 +283,7 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::wait() {
-        if (authorized() && !pending_ && !held_) {
+        if (authorized() && pending_ == Pending::None && !held_) {
             status_.state = "receiving";
             request<McpServerToolCall>(
                 tool(source_.operation, source_.arguments),
@@ -265,6 +306,8 @@ namespace ai::openai::codex::frontend {
             std::string rejection;
             if (observation.content.size() > static_cast<std::size_t>(b.maxBytes)) {
                 rejection = "size limit";
+            } else if (b.policy != "display" && observation.content.size() > MaxDocumentBytes) {
+                rejection = "Codex document limit";
             } else {
                 rejection = source_.decode(*outcome.document, observation);
                 const auto now = nowMs();
@@ -289,7 +332,7 @@ namespace ai::openai::codex::frontend {
                                 held_.reset();
                                 ++status_.dropped;
                                 status_.reason = "deferred observation expired";
-                                if (!pending_) {
+                                if (pending_ == Pending::None) {
                                     rearm();
                                 }
                             },
@@ -317,8 +360,8 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::disposition() {
-        if (authorized() && held_ && !pending_) {
-            if (activeTurn_ || cancelling_) {
+        if (authorized() && held_ && pending_ == Pending::None) {
+            if (busy()) {
                 defer();
             } else {
                 // A fresh read also covers a turn submitted before this binding was enabled.
@@ -329,7 +372,7 @@ namespace ai::openai::codex::frontend {
                         refuse("conversation unavailable");
                     } else if (!held_) {
                         rearm();
-                    } else if (type == "active" || activeTurn_ || cancelling_) {
+                    } else if (type == "active" || busy()) {
                         defer();
                     } else {
                         submit();
@@ -362,87 +405,133 @@ namespace ai::openai::codex::frontend {
             Json output{{"namespace", source_.server}, {"name", source_.operation}, {"output", observation.content}};
             if (b.policy == "context") {
                 output["type"] = "function_call_output";
-                request<ThreadInjectItems>(
-                    {{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}},
-                    [this](const Json&) {
-                        ++status_.inserted;
-                        rearm();
-                    },
-                    nullptr,
-                    true);
+                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}},
+                                           [this](const auto&, bool current) {
+                                               ++status_.inserted;
+                                               if (current) {
+                                                   rearm();
+                                               }
+                                           });
             } else {
-                request<TurnStart>(
-                    {{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}},
-                    [this](const Json& result) {
-                        eventTurn_ = result.at("turn").at("id").get<std::string>();
-                        activeTurn_ = true;
-                        ++status_.started;
-                        rearm();
-                    },
-                    nullptr,
-                    true);
+                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}},
+                                   [this, conversation = b.conversation](const auto& response, bool current) {
+                                       const auto id = response.turn().id().value_or("");
+                                       if (id.empty()) {
+                                           ++status_.uncertain;
+                                           if (current) {
+                                               invalidate("turn identity unavailable");
+                                           }
+                                       } else {
+                                           if (!eventTurn_.empty()) {
+                                               ++status_.uncertain;
+                                           }
+                                           eventTurn_ = id;
+                                           eventConversation_ = conversation;
+                                           ++status_.started;
+                                           if (current) {
+                                               turnId_ = id;
+                                               activeTurn_ = true;
+                                               rearm();
+                                           }
+                                       }
+                                   });
             }
         }
     }
 
+    void Observations::disconnected() {
+        const bool unresolved = !eventTurn_.empty();
+        if (unresolved) {
+            eventTurn_.clear();
+            ++status_.uncertain;
+        }
+        if (status_.active()) {
+            invalidate(sdk_.connectionId() ? "provider disconnected" : "frontend disconnected");
+        } else if (unresolved) {
+            changed();
+        }
+    }
+
+    bool Observations::busy() const {
+        return activeTurn_ || cancelling_ || std::ranges::any_of(sdk_.pending_, [this](const auto& entry) {
+                   return entry.second.conversation == status_.binding.conversation;
+               });
+    }
+
     void Observations::submitting(const Json& message) {
-        if (authorized() && message.contains("params") && message.at("params").is_object() &&
-            message.at("params").value("threadId", Json()) == status_.binding.conversation) {
-            const auto method = message.value("method", "");
-            if (method == "turn/start" || method == "turn/interrupt") {
-                userSubmission_ = protocol::jsonRpcIdKey(message).value_or("");
-                if (method == "turn/interrupt") {
-                    cancelling_ = true;
-                } else {
-                    activeTurn_ = true;
-                }
+        const auto params = message.find("params");
+        if (authorized() && params != message.end() && params->is_object() &&
+            params->value("threadId", Json()) == status_.binding.conversation) {
+            const auto& method = message.at("method");
+            if (method == "turn/interrupt") {
+                cancelling_ = true;
+                turnId_ = params->value("turnId", "");
             } else if (method == "thread/archive" || method == "thread/unsubscribe") {
                 invalidate("conversation closing");
             }
         }
     }
 
-    void Observations::submitted(const Json& message) {
-        if (!userSubmission_.empty() && protocol::jsonRpcIdKey(message) == userSubmission_) {
-            userSubmission_.clear();
+    void Observations::submitted(const std::string& conversation, const Json& message) {
+        if (authorized() && conversation == status_.binding.conversation) {
+            const auto result = message.find("result");
             if (message.contains("error")) {
                 invalidate("user turn operation refused, reconcile conversation");
+            } else if (result != message.end() && result->contains("turn") && result->at("turn").is_object()) {
+                activeTurn_ = true;
+                if (turnId_.empty()) {
+                    turnId_ = result->at("turn").value("id", "");
+                }
+            } else {
+                disposition();
             }
         }
     }
 
     void Observations::lifecycle(const Json& message) {
-        if (authorized() && message.contains("params") && message.at("params").is_object()) {
-            const auto& params = message.at("params");
-            const auto method = message.value("method", "");
-            if (params.value("threadId", Json()) == status_.binding.conversation) {
+        const auto params = message.find("params");
+        if (params != message.end() && params->is_object()) {
+            const auto& method = message.at("method");
+            const auto thread = params->value("threadId", Json());
+            const auto turn = params->find("turn");
+            const bool terminal = method == "turn/completed" && turn != params->end() && turn->is_object();
+            const bool outcome = terminal && thread == eventConversation_ && !eventTurn_.empty() && turn->value("id", Json()) == eventTurn_;
+            if (outcome) {
+                const auto status = turn->value("status", Json());
+                if (status == "completed") {
+                    ++status_.completed;
+                } else if (status == "interrupted") {
+                    ++status_.interrupted;
+                } else if (status == "failed") {
+                    ++status_.failed;
+                } else {
+                    ++status_.uncertain;
+                }
+                eventTurn_.clear();
+            }
+            if (authorized() && thread == status_.binding.conversation) {
                 if (method == "thread/closed" || method == "thread/archived") {
                     invalidate("conversation unavailable");
-                } else if (method == "turn/started") {
+                } else if (method == "turn/started" && turn != params->end() && turn->is_object()) {
                     activeTurn_ = true;
+                    turnId_ = turn->value("id", "");
                 } else if (method == "thread/status/changed") {
-                    const auto type =
-                        params.contains("status") && params.at("status").is_object() ? params.at("status").value("type", Json()) : Json();
+                    const auto status = params->find("status");
+                    const auto type = status != params->end() && status->is_object() ? status->value("type", Json()) : Json();
                     if (type == "active") {
                         activeTurn_ = true;
                     } else if (type != "idle") {
                         invalidate("conversation unavailable");
                     }
-                } else if (method == "turn/completed" && params.contains("turn") && params.at("turn").is_object()) {
-                    const auto& turn = params.at("turn");
-                    if (!eventTurn_.empty() && turn.value("id", "") == eventTurn_) {
-                        if (turn.value("status", "") == "completed") {
-                            ++status_.completed;
-                        } else {
-                            ++status_.interrupted;
-                        }
-                        eventTurn_.clear();
-                    }
+                } else if (terminal && (turnId_.empty() || turn->value("id", Json()) == turnId_)) {
                     activeTurn_ = false;
                     cancelling_ = false;
-                    changed();
+                    turnId_.clear();
                     disposition();
                 }
+            }
+            if (outcome) {
+                changed();
             }
         }
     }

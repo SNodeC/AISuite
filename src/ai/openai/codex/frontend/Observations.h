@@ -49,11 +49,13 @@ namespace ai::openai::codex::frontend {
         void refuse(std::string reason);
         void changed(const agent::Observation* observation = nullptr);
         void authority();
+        void disconnected();
+        bool busy() const;
         void lifecycle(const nlohmann::json& message);
         void submitting(const nlohmann::json& message);
-        void submitted(const nlohmann::json& message);
+        void submitted(const std::string& conversation, const nlohmann::json& message);
         template <typename Operation, typename Callback>
-        void request(nlohmann::json params, Callback callback, McpSource::Classify consuming = nullptr, bool consequential = false);
+        void request(nlohmann::json params, Callback callback, McpSource::Classify consuming = nullptr);
         void begin();
         void discover();
         void checkSource();
@@ -72,11 +74,13 @@ namespace ai::openai::codex::frontend {
         agent::ObservationReceiver receiver_;
         std::uint64_t epoch_ = 0;
         std::uint64_t generation_ = 0;
-        bool pending_ = false;
+        enum class Pending { None, Request, Creation };
+        Pending pending_ = Pending::None;
         bool activeTurn_ = false;
         bool cancelling_ = false;
         std::string eventTurn_;
-        std::string userSubmission_;
+        std::string eventConversation_;
+        std::string turnId_;
         std::optional<agent::Observation> held_;
         core::timer::Timer timer_;
     };

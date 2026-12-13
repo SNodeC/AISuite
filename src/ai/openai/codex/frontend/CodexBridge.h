@@ -44,31 +44,15 @@ namespace ai::openai::codex::frontend {
         void onBridgeEvent(BridgeEventHandler handler);
         void transportDisconnected(std::string_view reason);
 
-        template <typename Operation, bool observation = false>
+        template <typename Operation>
         std::string request(const typename Operation::Params& params, ResponseHandler<Operation> handler) {
-            return requestTyped(
-                Operation::method,
-                std::make_optional(nlohmann::json(params.getPayload())),
-                [handler = std::move(handler)](nlohmann::json message) mutable {
-                    typename Operation::Response response(std::move(message));
-                    if (handler) {
-                        handler(response);
-                    }
-                },
-                observation);
+            return requestTyped<Operation>(std::make_optional(params.getPayload()), std::move(handler), false);
         }
 
         template <typename Operation>
             requires(!Operation::paramsRequired)
         std::string request(ResponseHandler<Operation> handler) {
-            return requestTyped(Operation::method,
-                                std::nullopt,
-                                [handler = std::move(handler)](nlohmann::json message) mutable {
-                                    typename Operation::Response response(std::move(message));
-                                    if (handler) {
-                                        handler(response);
-                                    }
-                                });
+            return requestTyped<Operation>(std::nullopt, std::move(handler), false);
         }
 
         template <typename Operation>
@@ -187,8 +171,28 @@ namespace ai::openai::codex::frontend {
         using PendingHandler = std::function<void(nlohmann::json)>;
         using EventDispatcher = std::function<void(nlohmann::json)>;
 
-        std::string
-        requestTyped(std::string_view method, std::optional<nlohmann::json> params, PendingHandler handler, bool observation = false);
+        friend class Observations;
+        struct Pending {
+            PendingHandler handler;
+            std::string conversation;
+            void complete(const nlohmann::json& message) const noexcept;
+        };
+
+        template <typename Operation>
+        std::string requestTyped(std::optional<nlohmann::json> params, ResponseHandler<Operation> handler, bool observation) {
+            return requestTyped(
+                Operation::method,
+                std::move(params),
+                [handler = std::move(handler)](nlohmann::json message) {
+                    if (handler) {
+                        typename Operation::Response response(std::move(message));
+                        handler(response);
+                    }
+                },
+                observation);
+        }
+
+        std::string requestTyped(std::string_view method, std::optional<nlohmann::json> params, PendingHandler handler, bool observation);
         bool sendNotification(std::string_view method, std::optional<nlohmann::json> params);
         bool sendServerResponse(const nlohmann::json& id, const nlohmann::json& result);
         bool sendServerError(const nlohmann::json& id, int code, std::string_view message, nlohmann::json data);
@@ -198,13 +202,12 @@ namespace ai::openai::codex::frontend {
         void registerServerNotificationHandler(std::string_view method, EventDispatcher handler);
         void updateBridgeState(const nlohmann::json& message);
         void failPending(std::string_view reason, int code) noexcept;
-        std::string nextRequestId();
 
         Observations observations_;
         Sender sender_;
         RawHandler rawHandler_;
         BridgeEventHandler bridgeEventHandler_;
-        std::unordered_map<std::string, PendingHandler> pending_;
+        std::unordered_map<std::string, Pending> pending_;
         std::unordered_map<std::string, EventDispatcher> serverRequestHandlers_;
         std::unordered_map<std::string, EventDispatcher> serverNotificationHandlers_;
         std::optional<std::string> connectionId_;

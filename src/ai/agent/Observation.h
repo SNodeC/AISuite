@@ -14,6 +14,7 @@ namespace ai::agent {
         int maxBytes = 8192;
         int maxAgeMs = 60000;
         int intervalMs = 1000;
+        std::string workspace = {};
 
         static constexpr int minInterval = 100, maxInterval = 3600000;
         static constexpr int minSize = 256, maxSize = 65536;
@@ -47,6 +48,7 @@ namespace ai::agent {
         std::uint64_t inserted = 0;
         std::uint64_t started = 0;
         std::uint64_t completed = 0;
+        std::uint64_t failed = 0;
         std::uint64_t interrupted = 0;
 
         bool admit(std::string rejection) {

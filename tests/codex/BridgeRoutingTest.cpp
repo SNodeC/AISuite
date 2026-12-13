@@ -406,6 +406,8 @@ int main() {
     test.expect(provider.messages.size() == 1 && provider.messages.back().at("method") == "thread/list",
                 "observer read request is forwarded to the app-server");
     const nlohmann::json readUpstreamId = provider.messages.back().at("id");
+    router.receiveFromFrontend(secondId, envelope({{"jsonrpc", "2.0"}, {"id", 10}, {"result", true}}));
+    test.expect(second.messages.back().at("kind") == "bridge.diagnostic", "a refused server reply cannot impersonate a pending read");
     test.expect(readUpstreamId != 10, "frontend request id is remapped before provider forwarding");
     router.receiveFromAppServer({{"jsonrpc", "2.0"}, {"id", readUpstreamId}, {"result", {{"data", nlohmann::json::array()}}}});
     test.expect(second.lastPayload() != nullptr && second.lastPayload()->at("id") == 10,

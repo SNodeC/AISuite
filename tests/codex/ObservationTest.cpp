@@ -196,6 +196,8 @@ int main(int argc, char** argv) {
     count = requests.size();
     events.disable();
     test.expect(count == requests.size() && events.status().started == 1, "disabling cannot interrupt accepted inference");
+    notification("turn/completed", {{"turn", {{"id", "event"}, {"status", "completed"}}}});
+    test.expect(events.status().completed == 1 && events.status().state == "disabled", "completion after disable retains accounting only");
     binding.policy = "display";
     source.retained = true;
     events.enable(binding, source.reception());
@@ -278,6 +280,205 @@ int main(int argc, char** argv) {
     reply({{"structuredContent", {{"status", "timeout"}}}});
     test.expect(events.status().stale == stale + 1, "late timeout is not a stale consume");
 
+    // The local display limit and the Codex history limit apply to different operations.
+    binding.maxBytes = 65536;
+    for (const std::string policy : {"context", "turn", "display"}) {
+        binding.policy = policy;
+        for (const auto size : {8192U, 8193U, 12001U, 65536U}) {
+            armFixture();
+            auto packet = sample("sized");
+            auto& document = packet["structuredContent"]["sample"];
+            document["text"] = "";
+            document["text"] = std::string(size - document.dump().size(), 'x');
+            const auto admitted = events.status().accepted;
+            const auto before = requests.size();
+            reply(packet);
+            if (policy == "display" || size <= 8192) {
+                test.expect(events.status().accepted == admitted + 1, "complete document admitted at applicable boundary");
+            } else {
+                test.expect(events.status().accepted == admitted && requests.size() == before &&
+                                events.status().reason == "Codex document limit",
+                            "unqualified document never reaches presentation, reconciliation or submission");
+            }
+            if (requests.size() != before) {
+                events.disable();
+                thread("idle");
+            }
+        }
+    }
+
+    binding.policy = "turn";
+    armFixture();
+    auto reserved = requests.back();
+    const auto consumed = events.status().accepted;
+    const auto requestCount = requests.size();
+    reserved["method"] = "turn/start";
+    reserved["params"] = {{"threadId", "alpha"}, {"input", Json::array()}};
+    test.expect(!sdk.sendRawJson(reserved) && requests.size() == requestCount, "raw requests cannot impersonate a consuming wait");
+    reply(sample("accounted"));
+    test.expect(events.status().accepted == consumed + 1, "attempted impersonation never retires the admitted wait");
+    thread("idle");
+    reply({{"turn", {{"id", "failed-event"}}}});
+    notification("thread/status/changed", {{"status", {{"type", "systemError"}}}});
+    test.expect(!events.status().active(), "provider error retires reception");
+    notification("turn/completed", {{"turn", {{"id", "failed-event"}, {"status", "failed"}}}});
+    test.expect(events.status().failed == 1 && events.status().interrupted == 0 && !events.status().active(),
+                "failure after suspension is accounted without restoring permission");
+    test.expect(!sdk.sendRawJson(reserved), "retired identities remain private");
+    sdk.receive({{"kind", "appserver"}, {"payload", {{"id", reserved["id"]}, {"result", sample("retired-secret")}}}});
+    test.expect(presented.find("retired-secret") == std::string::npos, "late raw replies remain invisible");
+    sdk.receive({{"kind", "appserver"}, {"payload", {{"id", reserved["id"]}, {"orphan", "invalid-secret"}}}});
+    test.expect(presented.find("invalid-secret") == std::string::npos, "malformed late replies cannot disclose data");
+    const auto ordinary =
+        Json{{"jsonrpc", "2.0"}, {"id", 41}, {"method", "turn/start"}, {"params", {{"threadId", "alpha"}, {"input", Json::array()}}}};
+    const auto respond = [&](Json id, const Json& result) {
+        sdk.receive({{"kind", "appserver"}, {"payload", {{"id", id}, {"result", result}}}});
+    };
+    events.enable(binding, fixture);
+    const auto resolving = requests.back().at("id");
+    test.expect(sdk.sendRawJson(ordinary) && !sdk.sendRawJson(ordinary), "one admission per ordinary raw ID");
+    const auto typed = sdk.turnStart(codex::generated::v2::TurnStartParams(ordinary.at("params")), {});
+    auto collision = ordinary;
+    collision["id"] = typed;
+    test.expect(!sdk.sendRawJson(collision), "raw request cannot displace typed correlation");
+    respond(resolving, {{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}});
+    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+    notification("turn/completed", {{"turn", {{"id", "previous"}, {"status", "completed"}}}});
+    count = requests.size();
+    reply(sample("pending-user"));
+    test.expect(requests.size() == count && events.status().state == "deferred", "older idle read cannot retire ordinary submissions");
+    respond(typed, {{"turn", {{"id", "first"}}}});
+    notification("turn/completed", {{"turn", {{"id", "first"}, {"status", "completed"}}}});
+    test.expect(requests.size() == count, "another admitted submission still holds disposition");
+    respond(41, {{"turn", {{"id", "second"}}}});
+    notification("turn/completed", {{"turn", {{"id", "first"}, {"status", "completed"}}}});
+    test.expect(requests.size() == count, "unrelated terminal notification cannot clear the active turn");
+    notification("turn/completed", {{"turn", {{"id", "second"}, {"status", "completed"}}}});
+    test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read", "reconcile once after matching completion");
+    events.disable();
+    thread("idle");
+    armFixture();
+    reply(sample("pending-recheck"));
+    const auto recheck = requests.back().at("id");
+    test.expect(sdk.sendRawJson(ordinary), "retired ordinary ID can be reused");
+    count = requests.size();
+    notification("turn/completed", {{"turn", {{"id", "earlier"}, {"status", "interrupted"}}}});
+    respond(recheck, {{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}});
+    test.expect(requests.size() == count && events.status().state == "deferred", "fresh submission wins over in-flight idle response");
+    events.disable();
+    respond(41, {{"turn", {{"id", "later"}}}});
+
+    armFixture();
+    events.onChange([&](const auto& status, const auto*) {
+        if (status.reason == "binding replaced") {
+            events.disable();
+        }
+    });
+    events.enable(other, fixture);
+    test.expect(events.status().state == "disabled", "newer explicit disable wins inside replacement notification");
+    events.disable();
+    reply(sample("discard"));
+    int calls = 0;
+    events.onChange([&](const auto&, const auto*) {
+        ++calls;
+        events.onChange([&](const auto&, const auto*) {
+            ++calls;
+            events.onChange({});
+            events.resume();
+        });
+        events.suspend();
+    });
+    count = requests.size();
+    events.enable(binding, fixture);
+    test.expect(calls == 2 && requests.size() == count + 1, "receiver replacement, suspension and nested resume issue a single read");
+    thread("idle");
+    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+    events.onChange([&](const auto&, const auto*) {
+        throw std::runtime_error("presentation failed");
+    });
+    bool sent = false;
+    try {
+        sent = sdk.releaseController();
+    } catch (...) {
+    }
+    test.expect(sent && !events.status().active(), "presentation failure cannot suppress release");
+    events.onChange({});
+    reply(sample("release-late"));
+    armFixture();
+    bool detached = false;
+    events.onChange([&](const auto&, const auto*) {
+        detached = !sdk.connectionId() && !sdk.isController() && !sdk.providerReady() && sdk.providerGeneration() == 0;
+        throw std::runtime_error("teardown presentation failed");
+    });
+    const auto lost = events.status().uncertain;
+    try {
+        sdk.transportDisconnected("test");
+    } catch (...) {
+    }
+    test.expect(detached && events.status().uncertain == lost + 1, "release all transport facts before notifying and drain despite throws");
+    events.onChange({});
+    sdk.transportDisconnected("cleanup");
+    sdk.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 9));
+    sdk.receive(protocol::providerEvent("ready", 4, 10));
+    binding.policy = "context";
+    binding.policy = "turn";
+    armFixture();
+    reply(sample("interrupted"));
+    thread("idle");
+    reply({{"turn", {{"id", "interrupt-me"}}}});
+    events.suspend();
+    notification("turn/completed", {{"turn", {{"id", "interrupt-me"}, {"status", "interrupted"}}}});
+    test.expect(events.status().interrupted == 1 && events.status().failed == 1 && !events.status().active(),
+                "interrupted outcome is distinct after suspension");
+    armFixture();
+    reply(sample("lost outcome"));
+    thread("idle");
+    reply({{"turn", {{"id", "unresolved"}}}});
+    events.disable();
+    const auto beforeLoss = events.status().uncertain;
+    sdk.receive(protocol::providerEvent("ready", 5, 11));
+    notification("turn/completed", {{"turn", {{"id", "unresolved"}, {"status", "completed"}}}});
+    test.expect(events.status().uncertain == beforeLoss + 1 && events.status().completed == 1,
+                "generation replacement retires unresolved outcome without accepting a later spurious terminal event");
+    const auto starts = events.status().started;
+    armFixture();
+    reply(sample("revoked-after-submit"));
+    thread("idle");
+    events.disable();
+    reply({{"turn", {{"id", "after-disable"}}}});
+    notification("turn/completed", {{"turn", {{"id", "after-disable"}, {"status", "failed"}}}});
+    test.expect(events.status().started == starts + 1 && events.status().failed == 2 && !events.status().active(),
+                "late successful submission is accounted without restoring permission");
+    auto creating = binding;
+    creating.conversation = "new";
+    creating.workspace = "/first";
+    events.enable(creating, fixture);
+    creating.workspace = "/second";
+    events.enable(creating, fixture);
+    reply({{"thread", {{"id", "original"}}}});
+    test.expect(requests.back().at("method") == "thread/start" && requests.back().at("params").at("cwd") == "/second",
+                "a retired creation cannot select the replacement binding's conversation");
+    events.disable();
+    reply({{"thread", {{"id", "separate"}}}});
+
+    bool generationReady = false;
+    armFixture();
+    events.onChange([&](const auto&, const auto*) {
+        generationReady = sdk.providerReady() && sdk.providerGeneration() == 6;
+    });
+    sdk.receive(protocol::providerEvent("ready", 6, 12));
+    test.expect(generationReady && !events.status().active(), "provider replacement is visible before invalidation callbacks");
+    events.onChange({});
+    {
+        codex::frontend::CodexBridge temporary([](const Json&) {
+            return true;
+        });
+        temporary.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 1));
+        temporary.receive(protocol::providerEvent("ready", 1, 2));
+        temporary.observations().enable(binding, fixture);
+        test.expect(temporary.observations().status().state == "checking", "destruction with a pending read requires no live observer");
+    }
+    binding.policy = "context";
     binding.maxAgeMs = 1000;
     events.enable(binding, source.reception());
     ready();

@@ -34,103 +34,80 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::receive(const nlohmann::json& bridgeMessage) {
-        if (!bridgeMessage.is_object()) {
-            return false;
-        }
+        using Kind = protocol::JsonRpcKind;
         const auto kind = bridgeMessage.find("kind");
-        if (kind == bridgeMessage.end() || !kind->is_string()) {
-            return false;
-        }
-        if (*kind != "appserver") {
+        const auto payload = bridgeMessage.find("payload");
+        bool valid = kind != bridgeMessage.end() && kind->is_string();
+        if (valid && *kind != "appserver") {
             if (*kind == "bridge.connection" && connectionId_) {
-                observations_.invalidate("connection changed");
+                transportDisconnected("connection changed");
             }
             updateBridgeState(bridgeMessage);
             observations_.authority();
-            if (bridgeEventHandler_) {
+            if (const auto handler = bridgeEventHandler_) {
                 try {
-                    bridgeEventHandler_(bridgeMessage);
+                    handler(bridgeMessage);
                 } catch (...) {
                     std::clog << "codex-bridge-client: bridge event callback failed\n";
                 }
             }
-            return true;
-        }
-
-        const auto payload = bridgeMessage.find("payload");
-        if (payload == bridgeMessage.end() || !payload->is_object()) {
-            return false;
-        }
-        if (rawHandler_ && !observationMessage(*payload)) {
-            try {
-                rawHandler_(protocol::AppServerDirection::FromAppServer, *payload);
-            } catch (...) {
-                std::clog << "codex-bridge-client: raw inbound callback failed\n";
+        } else if (valid && payload != bridgeMessage.end() && payload->is_object()) {
+            const auto type = protocol::classifyJsonRpc(*payload);
+            const auto id = protocol::jsonRpcIdKey(*payload);
+            valid = type != Kind::Invalid;
+            if (type == Kind::Notification) {
+                observations_.lifecycle(*payload);
             }
-        }
-
-        const protocol::JsonRpcKind messageKind = protocol::classifyJsonRpc(*payload);
-        const std::optional<std::string> id = protocol::jsonRpcIdKey(*payload);
-        if (messageKind == protocol::JsonRpcKind::Response && id) {
-            observations_.submitted(*payload);
-            const auto pending = pending_.find(*id);
-            if (pending != pending_.end()) {
-                PendingHandler handler = std::move(pending->second);
-                pending_.erase(pending);
-                if (handler) {
+            if (const auto raw = rawHandler_; raw && (type == Kind::Request || !observationMessage(*payload))) {
+                try {
+                    raw(protocol::AppServerDirection::FromAppServer, *payload);
+                } catch (...) {
+                    std::clog << "codex-bridge-client: raw inbound callback failed\n";
+                }
+            }
+            if (type == Kind::Response && id) {
+                if (auto request = pending_.extract(*id)) {
+                    observations_.submitted(request.mapped().conversation, *payload);
+                    request.mapped().complete(*payload);
+                }
+            } else if (type == Kind::Notification || type == Kind::Request) {
+                const auto& handlers = type == Kind::Request ? serverRequestHandlers_ : serverNotificationHandlers_;
+                const auto handler = handlers.find(*protocol::jsonRpcMethod(*payload));
+                if (handler != handlers.end()) {
                     try {
-                        handler(*payload);
+                        const auto dispatch = handler->second;
+                        dispatch(*payload);
                     } catch (...) {
-                        std::clog << "codex-bridge-client: response callback failed\n";
+                        std::clog << "codex-bridge-client: server event callback failed\n";
+                        if (id) {
+                            sendServerError(payload->at("id"), -32603, "frontend request handler failed", nullptr);
+                        }
                     }
+                } else if (id) {
+                    sendServerError(payload->at("id"), -32601, "frontend has no handler for the server request", nullptr);
                 }
             }
-            return true;
+        } else {
+            valid = false;
         }
-
-        const std::optional<std::string> method = protocol::jsonRpcMethod(*payload);
-        if (messageKind == protocol::JsonRpcKind::Request && method) {
-            const auto handler = serverRequestHandlers_.find(*method);
-            if (handler != serverRequestHandlers_.end() && handler->second) {
-                EventDispatcher dispatcher = handler->second;
-                try {
-                    dispatcher(*payload);
-                } catch (...) {
-                    std::clog << "codex-bridge-client: server-request callback failed\n";
-                    if (id) {
-                        static_cast<void>(sendServerError((*payload)["id"],
-                                                          -32603,
-                                                          "frontend request handler failed",
-                                                          nullptr));
-                    }
-                }
-            } else if (id) {
-                static_cast<void>(sendServerError((*payload)["id"],
-                                                  -32601,
-                                                  "frontend has no handler for the server request",
-                                                  nullptr));
-            }
-            return true;
-        }
-        if (messageKind == protocol::JsonRpcKind::Notification && method) {
-            observations_.lifecycle(*payload);
-            const auto handler = serverNotificationHandlers_.find(*method);
-            if (handler != serverNotificationHandlers_.end() && handler->second) {
-                EventDispatcher dispatcher = handler->second;
-                try {
-                    dispatcher(*payload);
-                } catch (...) {
-                    std::clog << "codex-bridge-client: notification callback failed\n";
-                }
-            }
-            return true;
-        }
-        return messageKind != protocol::JsonRpcKind::Invalid;
+        return valid;
     }
 
     bool CodexBridge::sendRawJson(const nlohmann::json& appServerMessage) {
-        return protocol::classifyJsonRpc(appServerMessage) != protocol::JsonRpcKind::Invalid &&
-            sendAppServerMessage(appServerMessage);
+        const auto kind = protocol::classifyJsonRpc(appServerMessage);
+        const auto id = protocol::jsonRpcIdKey(appServerMessage);
+        bool sent = false;
+        if (kind == protocol::JsonRpcKind::Request) {
+            if (id && !observationMessage(appServerMessage) && pending_.try_emplace(*id).second) {
+                sent = sendAppServerMessage(appServerMessage);
+                if (!sent) {
+                    pending_.erase(*id);
+                }
+            }
+        } else if (kind != protocol::JsonRpcKind::Invalid) {
+            sent = sendAppServerMessage(appServerMessage);
+        }
+        return sent;
     }
 
     void CodexBridge::onRawJson(RawHandler handler) {
@@ -142,33 +119,29 @@ namespace ai::openai::codex::frontend {
     }
 
     void CodexBridge::transportDisconnected(std::string_view reason) {
-        observations_.invalidate("frontend disconnected");
-        failPending(reason, -32020);
         connectionId_.reset();
         controllerConnectionId_.reset();
         role_.reset();
         providerGeneration_ = 0;
         providerReady_ = false;
+        failPending(reason, -32020);
+    }
+
+    void CodexBridge::Pending::complete(const nlohmann::json& message) const noexcept {
+        if (handler) {
+            try {
+                handler(message);
+            } catch (...) {
+                std::clog << "codex-bridge-client: response callback failed\n";
+            }
+        }
     }
 
     void CodexBridge::failPending(std::string_view reason, int code) noexcept {
-        auto pending = std::move(pending_);
-        pending_.clear();
-        for (auto& [key, handler] : pending) {
-            if (!handler) {
-                continue;
-            }
-            nlohmann::json id = nullptr;
-            try {
-                id = nlohmann::json::parse(key);
-            } catch (const nlohmann::json::exception&) {
-            }
-            try {
-                handler(protocol::jsonRpcError(id, code, reason));
-            } catch (...) {
-                // A lifecycle callback is invoked exactly once and may never
-                // escape into a noexcept transport teardown path.
-            }
+        auto pending = std::exchange(pending_, {});
+        observations_.disconnected();
+        for (const auto& [key, request] : pending) {
+            request.complete(protocol::jsonRpcError(nlohmann::json::parse(key), code, reason));
         }
     }
 
@@ -214,41 +187,27 @@ namespace ai::openai::codex::frontend {
 
     std::string
     CodexBridge::requestTyped(std::string_view method, std::optional<nlohmann::json> params, PendingHandler handler, bool observation) {
-        const std::string id = (observation ? "observation:" : "") + nextRequestId();
-        const std::string key = nlohmann::json(id).dump();
-        nlohmann::json request{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}};
-        if (params) {
-            request["params"] = std::move(*params);
-        }
-
+        const auto prefix = (observation ? "observation:" : "") + connectionId_.value_or("unconnected-frontend") + "-request-";
+        std::string id, key;
+        do {
+            id = prefix + std::to_string(nextRequestNumber_++);
+            key = nlohmann::json(id).dump();
+        } while (pending_.contains(key));
+        Pending request{std::move(handler), {}};
         if (!connectionId_ || !providerReady_) {
-            if (handler) {
-                try {
-                    handler(protocol::jsonRpcError(
-                        id,
-                        connectionId_ ? -32002 : -32021,
-                        connectionId_ ? "app-server provider is not ready"
-                                      : "frontend bridge connection is not established"));
-                } catch (...) {
-                    std::clog << "codex-bridge-client: rejected request callback failed\n";
-                }
+            request.complete(protocol::jsonRpcError(id,
+                                                    connectionId_ ? -32002 : -32021,
+                                                    connectionId_ ? "app-server provider is not ready"
+                                                                  : "frontend bridge connection is not established"));
+        } else {
+            nlohmann::json message{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}};
+            if (params) {
+                message["params"] = std::move(*params);
             }
-            return id;
-        }
-        pending_[key] = std::move(handler);
-        if (!sendAppServerMessage(request)) {
-            const auto pending = pending_.find(key);
-            if (pending != pending_.end()) {
-                PendingHandler failed = std::move(pending->second);
-                pending_.erase(pending);
-                if (failed) {
-                    try {
-                        failed(protocol::jsonRpcError(
-                            id, -32020,
-                            "frontend bridge transport rejected request"));
-                    } catch (...) {
-                        std::clog << "codex-bridge-client: send-failure callback failed\n";
-                    }
+            pending_.emplace(key, std::move(request));
+            if (!sendAppServerMessage(message)) {
+                if (auto failed = pending_.extract(key)) {
+                    failed.mapped().complete(protocol::jsonRpcError(id, -32020, "frontend bridge transport rejected request"));
                 }
             }
         }
@@ -275,21 +234,30 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::sendAppServerMessage(const nlohmann::json& message) {
-        if (!connectionId_ || !sender_ || !sender_({{"kind", "appserver"}, {"payload", message}})) {
-            return false;
-        }
-        const bool observation = observationMessage(message);
-        if (!observation) {
-            observations_.submitting(message);
-        }
-        if (rawHandler_ && !observation) {
-            try {
-                rawHandler_(protocol::AppServerDirection::ToAppServer, message);
-            } catch (...) {
-                std::clog << "codex-bridge-client: raw outbound callback failed\n";
+        const bool request = protocol::classifyJsonRpc(message) == protocol::JsonRpcKind::Request;
+        const bool observation = request && observationMessage(message);
+        if (request && !observation) {
+            const auto& params = message.find("params");
+            const auto& method = message.at("method");
+            if (params != message.end() && params->is_object() && params->contains("threadId") && params->at("threadId").is_string() &&
+                (method == "turn/start" || method == "turn/interrupt")) {
+                pending_.at(*protocol::jsonRpcIdKey(message)).conversation = params->at("threadId").get<std::string>();
             }
         }
-        return true;
+        const bool sent = connectionId_ && sender_ && sender_({{"kind", "appserver"}, {"payload", message}});
+        if (sent && !observation) {
+            if (request) {
+                observations_.submitting(message);
+            }
+            if (const auto raw = rawHandler_) {
+                try {
+                    raw(protocol::AppServerDirection::ToAppServer, message);
+                } catch (...) {
+                    std::clog << "codex-bridge-client: raw outbound callback failed\n";
+                }
+            }
+        }
+        return sent;
     }
 
     bool CodexBridge::sendBridgeCommand(nlohmann::json command) {
@@ -313,11 +281,7 @@ namespace ai::openai::codex::frontend {
     }
 
     void CodexBridge::updateBridgeState(const nlohmann::json& message) {
-        const auto kindMember = message.find("kind");
-        if (kindMember == message.end() || !kindMember->is_string()) {
-            return;
-        }
-        const std::string kind = kindMember->get<std::string>();
+        const auto& kind = message.at("kind");
         const auto stringMember = [&message](std::string_view name) {
             const auto member = message.find(name);
             return member != message.end() && member->is_string() ? member->get<std::string>() : std::string{};
@@ -344,43 +308,23 @@ namespace ai::openai::codex::frontend {
             }
         } else if (kind == "bridge.provider") {
             const auto generation = message.find("providerGeneration");
-            if (generation == message.end() ||
-                (!generation->is_number_unsigned() && !generation->is_number_integer())) {
-                return;
-            }
-            std::uint64_t nextGeneration = 0;
-            if (generation->is_number_unsigned()) {
-                nextGeneration = generation->get<std::uint64_t>();
-            } else {
-                const std::int64_t generationValue = generation->get<std::int64_t>();
-                if (generationValue < 0) {
-                    return;
+            if (generation != message.end() && generation->is_number_integer() &&
+                (generation->is_number_unsigned() || generation->get<std::int64_t>() >= 0) &&
+                generation->get<std::uint64_t>() >= providerGeneration_) {
+                const auto next = generation->get<std::uint64_t>();
+                const bool replaced = providerGeneration_ != 0 && next > providerGeneration_;
+                providerGeneration_ = next;
+                const auto state = stringMember("state");
+                providerReady_ = state == "ready";
+                if (replaced || state == "disconnected") {
+                    const auto reason = stringMember("reason");
+                    failPending(replaced         ? "app-server provider generation changed"
+                                : reason.empty() ? "app-server disconnected"
+                                                 : reason,
+                                -32002);
                 }
-                nextGeneration = static_cast<std::uint64_t>(generationValue);
-            }
-            const std::string state = stringMember("state");
-            if (nextGeneration < providerGeneration_) {
-                return;
-            }
-            if (providerGeneration_ != 0 && nextGeneration > providerGeneration_) {
-                observations_.invalidate("provider changed");
-                failPending("app-server provider generation changed", -32002);
-            }
-            providerGeneration_ = nextGeneration;
-            providerReady_ = state == "ready";
-            if (state == "disconnected") {
-                observations_.invalidate("provider disconnected");
-                const std::string reason = stringMember("reason");
-                failPending(reason.empty() ? std::string_view{"app-server disconnected"}
-                                           : std::string_view{reason},
-                            -32002);
             }
         }
-    }
-
-    std::string CodexBridge::nextRequestId() {
-        const std::string prefix = connectionId_.value_or("unconnected-frontend");
-        return prefix + "-request-" + std::to_string(nextRequestNumber_++);
     }
 
 } // namespace ai::openai::codex::frontend
