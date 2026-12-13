@@ -6,6 +6,7 @@
 #define APPS_CODEX_BRIDGE_CLIENT_CONFIGURATION_H
 
 #include "ai/agent/Observation.h"
+#include "ai/openai/codex/frontend/MqttSource.h"
 #include "utils/SubCommand.h"
 
 #include <cstddef>
@@ -28,6 +29,7 @@ namespace apps::codex_bridge_client {
         bool events() const;
         int readyDescriptor() const;
         ai::agent::ObservationBinding binding() const;
+        ai::openai::codex::frontend::MqttSource source() const;
         bool jsonOutput() const;
         std::size_t maximumFrameBytes() const;
         std::string webSocketEndpoint() const;

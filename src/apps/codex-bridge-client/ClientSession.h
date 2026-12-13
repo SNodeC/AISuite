@@ -43,6 +43,7 @@ namespace apps::codex_bridge_client {
         void startNew(NewCommand command);
         void startup(const nlohmann::json& message);
         void startupFailure(std::string message);
+        nlohmann::json eventReport() const;
         void events(const std::string& action);
         const Configuration& configuration_;
         bool starting_ = false;

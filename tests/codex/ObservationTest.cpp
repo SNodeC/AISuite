@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later OR MIT */
 #include "TestHarness.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
+#include "ai/openai/codex/frontend/MqttSource.h"
 #include "core/SNodeC.h"
 
 #include <chrono>
@@ -34,8 +35,7 @@ int main(int argc, char** argv) {
     });
     ObservationBinding binding;
     binding.conversation = "alpha";
-    binding.source.server = "mqtt";
-    binding.source.topic = "in";
+    codex::frontend::MqttSource source{"mqtt", "in"};
     const auto reply = [&](const Json& result) {
         const auto id = requests.back().at("id");
         sdk.receive({{"kind", "appserver"}, {"payload", {{"id", id}, {"result", result}}}});
@@ -73,11 +73,15 @@ int main(int argc, char** argv) {
     sdk.receive(protocol::connectionEvent("opened", "me", protocol::Role::Observer, 1));
     sdk.receive(protocol::providerEvent("ready", 1, 2));
     test.expect(requests.empty() && events.status().state == "disabled", "disabled by default");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     test.expect(requests.empty(), "observer cannot arm");
     sdk.receive(protocol::controllerEvent("me", 3));
     test.expect(requests.empty(), "authority alone never enables reception");
-    events.enable(binding);
+    for (const auto& invalid : {codex::frontend::MqttSource{"mqtt", "in/#"}, codex::frontend::MqttSource{"mqtt", "in", 1}}) {
+        events.enable(binding, invalid.reception());
+        test.expect(requests.empty() && events.status().state == "suspended", "invalid source cannot issue calls");
+    }
+    events.enable(binding, source.reception());
     ready();
     auto count = requests.size();
     sdk.receive(protocol::controllerEvent("other", 4));
@@ -85,14 +89,14 @@ int main(int argc, char** argv) {
     reply(message("secret"));
     test.expect(requests.size() == count && events.status().stale == 1 && presented.find("secret") == std::string::npos,
                 "revoked wait is counted but invisible even after reacquiring control");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     const auto oldId = requests.back().at("id");
     sdk.receive(protocol::providerEvent("ready", 2, 6));
     sdk.receive({{"kind", "appserver"}, {"payload", {{"id", oldId}, {"result", message("secret")}}}});
     test.expect(events.status().state == "suspended" && presented.find("secret") == std::string::npos,
                 "provider replacement invalidates pending and late traffic");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     events.suspend();
     reply(message("secret"));
@@ -102,13 +106,13 @@ int main(int argc, char** argv) {
     test.expect(events.status().dropped > 0 && presented.find("secret") == std::string::npos, "retained data suppressed");
     events.disable();
     binding.maxBytes = 256;
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     reply(message(std::string(500, 'x')));
     test.expect(events.status().accepted == 0, "oversize publication refused");
     events.disable();
     binding.policy = "context";
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     notification("turn/started", {{"turn", {{"id", "busy"}}}});
     count = requests.size();
@@ -116,7 +120,7 @@ int main(int argc, char** argv) {
     test.expect(events.status().deferred == 1 && requests.size() == count, "active turn holds a single observation");
     notification("thread/closed", {});
     test.expect(events.status().state == "suspended", "closed thread disarms pending disposition");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     reply(message("accepted"));
     thread("idle");
@@ -124,19 +128,19 @@ int main(int argc, char** argv) {
     reply(Json::object());
     test.expect(events.status().inserted == 1, "context confirmed");
     events.disable();
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     auto other = binding;
     other.conversation = "beta";
     count = requests.size();
-    events.enable(other);
+    events.enable(other, source.reception());
     test.expect(events.status().state == "draining" && requests.size() == count, "rebinding never overlaps an admitted wait");
     reply(message("secret"));
     test.expect(requests.back().at("params").at("threadId") == "beta" && presented.find("secret") == std::string::npos,
                 "drained result cannot supply new conversation content");
     thread("idle");
     test.expect(events.status().state == "suspended", "mismatched thread ID never falls back");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     thread("notLoaded");
     test.expect(requests.back().at("method") == "thread/resume", "resume an unloaded thread by exact ID");
     ready();
@@ -144,13 +148,13 @@ int main(int argc, char** argv) {
     wrong["structuredContent"]["message"]["topic"] = "output";
     reply(wrong);
     test.expect(presented.find("secret") == std::string::npos, "response topic cannot expand the grant");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     auto expired = message("secret");
     expired["structuredContent"]["message"]["receivedMs"] = 1;
     reply(expired);
     test.expect(presented.find("secret") == std::string::npos, "expired data cannot reach presentation");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams({{"threadId", "alpha"}, {"turnId", "busy"}}), {});
     const auto cancel = requests.back();
@@ -165,14 +169,14 @@ int main(int argc, char** argv) {
     thread("idle");
     reply(Json::object());
     test.expect(events.status().inserted == 2, "one authorized insertion after cancellation");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     reply({{"structuredContent", {{"status", "timeout"}}}});
     reply({{"structuredContent", {{"connected", true}, {"waits", 0}}}});
     reply({{"structuredContent", {{"subscriptions", Json::array()}}}});
     test.expect(events.status().reason == "subscription withdrawn", "timeout cannot reverse an explicit withdrawal");
     binding.policy = "turn";
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     reply(message("authorized"));
     test.expect(requests.back().at("method") == "thread/read", "recheck before submitting");
@@ -180,7 +184,7 @@ int main(int argc, char** argv) {
     events.disable();
     thread("idle");
     test.expect(requests.size() == count, "disable during reconciliation prevents turn submission");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     reply(message("authorized"));
     thread("idle");
@@ -193,14 +197,14 @@ int main(int argc, char** argv) {
     events.disable();
     test.expect(count == requests.size() && events.status().started == 1, "disabling cannot interrupt accepted inference");
     binding.policy = "display";
-    binding.source.retained = true;
-    events.enable(binding);
+    source.retained = true;
+    events.enable(binding, source.reception());
     ready();
     reply(message("snapshot", true));
     test.expect(presented.find("snapshot") != std::string::npos, "explicit retained opt-in");
-    binding.source.retained = false;
+    source.retained = false;
     for (int i = 0; i < 2; ++i) {
-        events.enable(binding);
+        events.enable(binding, source.reception());
         ready();
         reply(message("repeat"));
     }
@@ -208,14 +212,14 @@ int main(int argc, char** argv) {
     test.expect(requests.back().at("params").at("tool") == "mqtt_wait", "display never starts a turn");
     events.disable();
     writable = false;
-    events.enable(binding);
+    events.enable(binding, source.reception());
     test.expect(events.status().state == "suspended", "local refusal cannot spin");
     writable = true;
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     reply({{"isError", true}});
     test.expect(events.status().state == "suspended", "MCP error suspends");
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     const auto uncertain = events.status().uncertain;
     sdk.transportDisconnected("test");
@@ -225,8 +229,57 @@ int main(int argc, char** argv) {
     sdk.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 7));
     sdk.receive(protocol::providerEvent("ready", 3, 8));
     binding.policy = "context";
+    // A different result envelope exercises the same lifecycle without MQTT grants or preparation.
+    using Source = codex::frontend::McpSource;
+    Source fixture;
+    fixture.server = "fixture";
+    fixture.operation = "next";
+    fixture.arguments = {{"window", 1}};
+    fixture.classify = [](const Json& result) noexcept {
+        return Source::Result{result.contains("sample") ? &result.at("sample") : nullptr};
+    };
+    fixture.decode = [](const Json& sample, Observation& observation) {
+        observation.id = sample.at("key");
+        observation.receivedMs = sample.at("time");
+        return std::string{};
+    };
+    const auto sample = [&](const std::string& key) {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        return Json{{"structuredContent",
+                     {{"sample", {{"key", key}, {"time", std::chrono::duration_cast<std::chrono::milliseconds>(now).count()}}}}}};
+    };
+    const auto armFixture = [&] {
+        events.enable(binding, fixture);
+        thread("idle");
+        reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+        const auto& params = requests.back().at("params");
+        test.expect(params.at("server") == "fixture" && params.at("tool") == "next" && params.at("arguments") == fixture.arguments,
+                    "source supplies reception contract");
+    };
+    armFixture();
+    const auto received = sample("visible");
+    reply(received);
+    thread("idle");
+    const auto& item = requests.back().at("params").at("items").at(0);
+    test.expect(item.at("namespace") == "fixture" && item.at("name") == "next" &&
+                    item.at("output") == received.at("structuredContent").at("sample").dump() && !item.contains("role") &&
+                    !item.contains("call_id"),
+                "a named external document preserves the actual source and operation");
+    reply(Json::object());
+    armFixture();
+    const auto stale = events.status().stale;
+    events.enable(binding, source.reception());
+    test.expect(events.status().state == "draining", "rebinding never overlaps consuming operations");
+    reply(sample("revoked"));
+    test.expect(events.status().stale == stale + 1 && presented.find("revoked") == std::string::npos,
+                "a late consume uses its original source classification and never reaches presentation");
+    ready();
+    events.disable();
+    reply({{"structuredContent", {{"status", "timeout"}}}});
+    test.expect(events.status().stale == stale + 1, "late timeout is not a stale consume");
+
     binding.maxAgeMs = 1000;
-    events.enable(binding);
+    events.enable(binding, source.reception());
     ready();
     notification("turn/started", {{"turn", {{"id", "busy"}}}});
     auto nearExpiry = message("expiring");

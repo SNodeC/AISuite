@@ -25,9 +25,9 @@ namespace apps::codex_bridge_client {
                                             CLI::IsMember({"display", "context", "turn"})),
                                   true);
         const ai::agent::ObservationBinding defaults;
-        waitMs_ = setConfigurable(
-            addOption("--event-wait-ms", "Consuming wait", "MS", defaults.source.waitMs, CLI::Range(defaults.minWait, defaults.maxWait)),
-            true);
+        const ai::openai::codex::frontend::MqttSource mqtt;
+        waitMs_ = setConfigurable(addOption("--event-wait-ms", "Consuming wait", "MS", mqtt.waitMs, CLI::Range(mqtt.minWait, mqtt.maxWait)),
+                                  true);
         intervalMs_ = setConfigurable(addOption("--event-interval-ms",
                                                 "Minimum processing interval",
                                                 "MS",
@@ -76,11 +76,14 @@ namespace apps::codex_bridge_client {
 
     ai::agent::ObservationBinding Configuration::binding() const {
         return {.conversation = thread_->as<std::string>(),
-                .source = {server_->as<std::string>(), topic_->as<std::string>(), waitMs_->as<int>(), retained_->as<bool>()},
                 .policy = policy_->as<std::string>(),
                 .maxBytes = maxBytes_->as<int>(),
                 .maxAgeMs = maxAgeMs_->as<int>(),
                 .intervalMs = intervalMs_->as<int>()};
+    }
+
+    ai::openai::codex::frontend::MqttSource Configuration::source() const {
+        return {server_->as<std::string>(), topic_->as<std::string>(), waitMs_->as<int>(), retained_->as<bool>()};
     }
 
     bool Configuration::jsonOutput() const {

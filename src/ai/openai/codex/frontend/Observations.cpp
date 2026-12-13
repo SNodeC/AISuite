@@ -7,7 +7,6 @@
 #include <chrono>
 #include <nlohmann/json.hpp>
 #include <utility>
-#include <utils/base64.h>
 
 namespace ai::openai::codex::frontend {
     namespace {
@@ -16,32 +15,6 @@ namespace ai::openai::codex::frontend {
 
         std::int64_t nowMs() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        }
-
-        bool validMessage(const Json& message, const agent::ObservationBinding& binding) {
-            const auto& payload = message.at("payload").get_ref<const std::string&>();
-            const auto encoding = message.at("encoding");
-            bool valid = message.at("topic") == binding.source.topic && message.at("id").is_number_integer() && message.at("id") > 0 &&
-                         message.at("receivedMs").is_number_integer() && message.at("receivedMs") > 0 &&
-                         message.at("bytes").is_number_integer() && message.at("qos").is_number_integer() && message.at("qos") >= 0 &&
-                         message.at("qos") <= 2 && message.at("retained").is_boolean() && message.at("dup").is_boolean();
-            if (valid && encoding == "base64" && std::ranges::all_of(payload, [](unsigned char ch) {
-                    return ch < 128;
-                })) {
-                const auto bytes = base64::base64_decode(payload);
-                valid = message.at("bytes") == bytes.size() &&
-                        payload == base64::base64_encode(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
-            } else {
-                valid = valid && encoding == "utf8" && message.at("bytes") == payload.size();
-            }
-            return valid;
-        }
-
-        Json tool(const agent::ObservationBinding& binding, std::string name, Json args = Json::object()) {
-            return {{"threadId", binding.conversation},
-                    {"server", binding.source.server},
-                    {"tool", std::move(name)},
-                    {"arguments", std::move(args)}};
         }
     } // namespace
 
@@ -55,35 +28,6 @@ namespace ai::openai::codex::frontend {
 
     const agent::ObservationStatus& Observations::status() const {
         return status_;
-    }
-
-    Json Observations::report() const {
-        const auto& b = status_.binding;
-        return {{"kind", "client.observations"},
-                {"state", status_.state},
-                {"reason", status_.reason},
-                {"controller", sdk_.isController()},
-                {"providerReady", sdk_.providerReady()},
-                {"conversation", b.conversation},
-                {"server", b.source.server},
-                {"topic", b.source.topic},
-                {"waitMs", b.source.waitMs},
-                {"retained", b.source.retained},
-                {"policy", b.policy},
-                {"maxBytes", b.maxBytes},
-                {"maxAgeMs", b.maxAgeMs},
-                {"intervalMs", b.intervalMs},
-                {"accepted", status_.accepted},
-                {"stale", status_.stale},
-                {"dropped", status_.dropped},
-                {"refused", status_.refused},
-                {"uncertain", status_.uncertain},
-                {"timeouts", status_.timeouts},
-                {"deferred", status_.deferred},
-                {"inserted", status_.inserted},
-                {"started", status_.started},
-                {"completed", status_.completed},
-                {"interrupted", status_.interrupted}};
     }
 
     void Observations::onChange(agent::ObservationReceiver receiver) {
@@ -140,20 +84,22 @@ namespace ai::openai::codex::frontend {
 
     void Observations::resume() {
         if (status_.state == "suspended" && status_.binding.conversation != "new") {
-            enable(status_.binding);
+            enable(status_.binding, source_);
         }
     }
 
-    void Observations::enable(agent::ObservationBinding binding) {
+    void Observations::enable(agent::ObservationBinding binding, McpSource source) {
         if (status_.active()) {
             invalidate("binding replaced");
         }
         ++epoch_;
         generation_ = sdk_.providerGeneration();
         status_.binding = std::move(binding);
+        source_ = std::move(source);
         status_.state = pending_ ? "draining" : "checking";
         status_.reason.clear();
-        if (!status_.binding.valid()) {
+        if (!status_.binding.valid() || source_.server.empty() || source_.operation.empty() || !source_.arguments.is_object() ||
+            !source_.classify || !source_.decode) {
             refuse("invalid observation binding");
         } else if (!authorized()) {
             refuse("ready provider and controller required");
@@ -165,7 +111,7 @@ namespace ai::openai::codex::frontend {
     }
 
     template <typename Operation, typename Callback>
-    void Observations::request(Json params, Callback callback, bool consuming, bool consequential) {
+    void Observations::request(Json params, Callback callback, McpSource::Classify consuming, bool consequential) {
         if (authorized() && !pending_) {
             pending_ = true;
             sdk_.request<Operation, true>(
@@ -179,7 +125,7 @@ namespace ai::openai::codex::frontend {
                     }
                     if (epoch != epoch_ || !authorized()) {
                         if (consuming && response && response.getPayload().contains("structuredContent") &&
-                            response.getPayload().at("structuredContent").contains("message")) {
+                            consuming(response.getPayload().at("structuredContent")).document) {
                             ++status_.stale;
                         }
                         changed();
@@ -195,7 +141,7 @@ namespace ai::openai::codex::frontend {
                         try {
                             if constexpr (std::is_same_v<Operation, McpServerToolCall>) {
                                 if (response.isError().value_or(false) || !response.structuredContent().is_object()) {
-                                    refuse("MQTTMCP tool failure");
+                                    refuse("MCP tool failure");
                                 } else {
                                     callback(response.structuredContent());
                                 }
@@ -228,7 +174,7 @@ namespace ai::openai::codex::frontend {
                         discover();
                     }
                 },
-                false,
+                nullptr,
                 true);
         } else {
             request<ThreadRead>({{"threadId", b.conversation}}, [this](const Json& result) {
@@ -257,94 +203,79 @@ namespace ai::openai::codex::frontend {
 
     void Observations::discover() {
         const auto& b = status_.binding;
-        request<McpServerStatusList>({{"threadId", b.conversation}, {"serverName", b.source.server}}, [this](const Json& result) {
+        request<McpServerStatusList>({{"threadId", b.conversation}, {"serverName", source_.server}}, [this](const Json& result) {
             const bool found = std::ranges::any_of(result.at("data"), [this](const Json& server) {
-                return server.at("name") == status_.binding.source.server && server.at("tools").contains("mqtt_wait");
+                return server.at("name") == source_.server && server.at("tools").contains(source_.operation);
             });
             if (found) {
                 checkSource();
             } else {
-                refuse("mqtt_wait unavailable");
+                refuse(source_.operation + " unavailable");
             }
         });
+    }
+
+    Json Observations::tool(std::string name, Json arguments) const {
+        return {{"threadId", status_.binding.conversation},
+                {"server", source_.server},
+                {"tool", std::move(name)},
+                {"arguments", std::move(arguments)}};
     }
 
     void Observations::checkSource() {
-        request<McpServerToolCall>(tool(status_.binding, "mqtt_status"), [this](const Json& result) {
-            if (result.at("connected") != true) {
-                refuse("broker disconnected");
-            } else if (result.at("waits") != 0) {
-                refuse("consumer already waiting");
-            } else {
-                interest();
-            }
-        });
-    }
-
-    void Observations::interest() {
-        request<McpServerToolCall>(tool(status_.binding, "mqtt_subscriptions"), [this](const Json& result) {
-            const auto& b = status_.binding;
-            const auto& subscriptions = result.at("subscriptions");
-            const auto found = std::ranges::find_if(subscriptions, [&](const Json& entry) {
-                return entry.at("filter") == b.source.topic && entry.at("desired") == true;
-            });
-            if (!subscriptions.is_array()) {
-                refuse("invalid subscription inventory");
-            } else if (found == subscriptions.end() && status_.state != "checking") {
-                refuse("subscription withdrawn");
-            } else if (found == subscriptions.end()) {
-                request<McpServerToolCall>(tool(b, "mqtt_subscribe", {{"filter", b.source.topic}}), [this](const Json& grant) {
-                    if (grant.at("status") == "acknowledged") {
+        if (const auto prepare = source_.prepare) {
+            prepare(
+                status_.state == "checking",
+                [this](std::string name, Json args, auto callback) {
+                    request<McpServerToolCall>(tool(std::move(name), std::move(args)), std::move(callback));
+                },
+                [this](std::string error) {
+                    if (error.empty()) {
                         wait();
                     } else {
-                        refuse("subscription not acknowledged");
+                        refuse(std::move(error));
                     }
                 });
-            } else if (found->at("state") == "active") {
-                wait();
-            } else {
-                refuse("subscription unavailable");
-            }
-        });
+        } else {
+            wait();
+        }
     }
 
     void Observations::wait() {
         if (authorized() && !pending_ && !held_) {
-            const auto& b = status_.binding;
             status_.state = "receiving";
             request<McpServerToolCall>(
-                tool(b, "mqtt_wait", {{"filter", b.source.topic}, {"timeoutMs", b.source.waitMs}}),
+                tool(source_.operation, source_.arguments),
                 [this](const Json& result) {
                     receive(result);
                 },
-                true);
+                source_.classify);
             changed();
         }
     }
 
     void Observations::receive(const Json& result) {
         const auto& b = status_.binding;
-        if (result.at("status") == "timeout") {
+        const auto outcome = source_.classify(result);
+        if (outcome.timeout) {
             ++status_.timeouts;
             checkSource();
-        } else if (result.at("status") == "message") {
-            const auto& message = result.at("message");
-            auto content = message.dump();
+        } else if (outcome.document) {
+            agent::Observation observation{source_.server, {}, 0, outcome.document->dump()};
             std::string rejection;
-            if (content.size() > static_cast<std::size_t>(b.maxBytes)) {
+            if (observation.content.size() > static_cast<std::size_t>(b.maxBytes)) {
                 rejection = "size limit";
-            } else if (!validMessage(message, b)) {
-                rejection = "invalid observation or topic";
-            } else if (!b.source.retained && message.at("retained") == true) {
-                rejection = "retained";
-            } else if (message.at("receivedMs") > nowMs() || message.at("receivedMs") < nowMs() - b.maxAgeMs) {
-                rejection = "outside observation lifetime";
+            } else {
+                rejection = source_.decode(*outcome.document, observation);
+                const auto now = nowMs();
+                if (rejection.empty() && (observation.receivedMs > now || observation.receivedMs < now - b.maxAgeMs)) {
+                    rejection = "outside observation lifetime";
+                }
             }
             if (!status_.admit(std::move(rejection))) {
                 rearm();
             } else {
                 status_.state = "processing";
-                agent::Observation observation{b.source.server, message.at("id").dump(), message.at("receivedMs"), std::move(content)};
                 const auto epoch = epoch_;
                 changed(&observation);
                 if (epoch == epoch_ && authorized()) {
@@ -368,7 +299,7 @@ namespace ai::openai::codex::frontend {
                 }
             }
         } else {
-            refuse("invalid mqtt_wait outcome");
+            refuse("invalid reception outcome");
         }
     }
 
@@ -428,7 +359,7 @@ namespace ai::openai::codex::frontend {
             rearm();
         } else {
             status_.reason.clear();
-            Json output{{"namespace", observation.source}, {"name", "mqtt_wait"}, {"output", observation.content}};
+            Json output{{"namespace", source_.server}, {"name", source_.operation}, {"output", observation.content}};
             if (b.policy == "context") {
                 output["type"] = "function_call_output";
                 request<ThreadInjectItems>(
@@ -437,7 +368,7 @@ namespace ai::openai::codex::frontend {
                         ++status_.inserted;
                         rearm();
                     },
-                    false,
+                    nullptr,
                     true);
             } else {
                 request<TurnStart>(
@@ -448,7 +379,7 @@ namespace ai::openai::codex::frontend {
                         ++status_.started;
                         rearm();
                     },
-                    false,
+                    nullptr,
                     true);
             }
         }

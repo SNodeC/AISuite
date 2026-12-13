@@ -5,22 +5,42 @@
 #include "ai/agent/Observation.h"
 
 #include <core/timer/Timer.h>
-#include <nlohmann/json_fwd.hpp>
+#include <nlohmann/json.hpp>
 #include <optional>
 
 namespace ai::openai::codex::frontend {
     class CodexBridge;
 
+    struct McpSource {
+        using Json = nlohmann::json;
+        using Call = std::function<void(std::string, Json, std::function<void(const Json&)>)>;
+        using Ready = std::function<void(std::string)>;
+
+        // Borrow the document from this response only. No document and no timeout means failure.
+        struct Result {
+            const Json* document = nullptr;
+            bool timeout = false;
+        };
+        using Classify = Result (*)(const Json&) noexcept;
+
+        std::string server;
+        std::string operation;
+        Json arguments;
+        // Use Call and Ready only inline or inside a callback issued through Call.
+        std::function<void(bool, Call, Ready)> prepare;
+        Classify classify = nullptr;
+        std::function<std::string(const Json&, agent::Observation&)> decode;
+    };
+
     class Observations {
     public:
         ~Observations();
         void onChange(agent::ObservationReceiver receiver);
-        void enable(agent::ObservationBinding binding);
+        void enable(agent::ObservationBinding binding, McpSource source);
         void suspend();
         void resume();
         void disable();
         const agent::ObservationStatus& status() const;
-        nlohmann::json report() const;
 
     private:
         friend class CodexBridge;
@@ -33,11 +53,11 @@ namespace ai::openai::codex::frontend {
         void submitting(const nlohmann::json& message);
         void submitted(const nlohmann::json& message);
         template <typename Operation, typename Callback>
-        void request(nlohmann::json params, Callback callback, bool consuming = false, bool consequential = false);
+        void request(nlohmann::json params, Callback callback, McpSource::Classify consuming = nullptr, bool consequential = false);
         void begin();
         void discover();
         void checkSource();
-        void interest();
+        nlohmann::json tool(std::string name, nlohmann::json arguments) const;
         void wait();
         void receive(const nlohmann::json& result);
         void rearm();
@@ -48,6 +68,7 @@ namespace ai::openai::codex::frontend {
 
         CodexBridge& sdk_;
         agent::ObservationStatus status_;
+        McpSource source_;
         agent::ObservationReceiver receiver_;
         std::uint64_t epoch_ = 0;
         std::uint64_t generation_ = 0;

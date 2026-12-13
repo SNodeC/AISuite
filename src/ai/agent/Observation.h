@@ -8,32 +8,20 @@
 #include <utility>
 
 namespace ai::agent {
-    struct MqttSource {
-        std::string server;
-        std::string topic;
-        int waitMs = 5000;
-        bool retained = false;
-    };
-
     struct ObservationBinding {
         std::string conversation;
-        MqttSource source;
         std::string policy = "display";
         int maxBytes = 8192;
         int maxAgeMs = 60000;
         int intervalMs = 1000;
 
-        static constexpr int minWait = 250, maxWait = 10000;
         static constexpr int minInterval = 100, maxInterval = 3600000;
         static constexpr int minSize = 256, maxSize = 65536;
         static constexpr int minAge = 1000, maxAge = 86400000;
 
         bool valid() const {
-            return !conversation.empty() && !source.server.empty() && !source.topic.empty() && source.topic.size() <= 256 &&
-                   source.topic.find_first_of("+#") == std::string::npos && source.topic.find('\0') == std::string::npos &&
-                   (policy == "display" || policy == "context" || policy == "turn") && source.waitMs >= minWait &&
-                   source.waitMs <= maxWait && intervalMs >= minInterval && intervalMs <= maxInterval && maxBytes >= minSize &&
-                   maxBytes <= maxSize && maxAgeMs >= minAge && maxAgeMs <= maxAge;
+            return !conversation.empty() && (policy == "display" || policy == "context" || policy == "turn") && intervalMs >= minInterval &&
+                   intervalMs <= maxInterval && maxBytes >= minSize && maxBytes <= maxSize && maxAgeMs >= minAge && maxAgeMs <= maxAge;
         }
     };
 

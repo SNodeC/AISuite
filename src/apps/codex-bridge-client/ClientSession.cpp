@@ -53,7 +53,7 @@ namespace apps::codex_bridge_client {
             presenter_.setWatchEnabled(false);
         }
         sdk_.observations().onChange([this](const auto& status, const auto* observation) {
-            auto report = sdk_.observations().report();
+            auto report = eventReport();
             if (observation) {
                 report["id"] = observation->id;
                 report["receivedMs"] = observation->receivedMs;
@@ -105,6 +105,37 @@ namespace apps::codex_bridge_client {
         }
     }
 
+    nlohmann::json ClientSession::eventReport() const {
+        const auto& status = sdk_.observations().status();
+        const auto source = configuration_.source();
+        const auto& b = status.binding;
+        return {{"kind", "client.observations"},
+                {"state", status.state},
+                {"reason", status.reason},
+                {"controller", sdk_.isController()},
+                {"providerReady", sdk_.providerReady()},
+                {"conversation", b.conversation},
+                {"server", source.server},
+                {"topic", source.topic},
+                {"waitMs", source.waitMs},
+                {"retained", source.retained},
+                {"policy", b.policy},
+                {"maxBytes", b.maxBytes},
+                {"maxAgeMs", b.maxAgeMs},
+                {"intervalMs", b.intervalMs},
+                {"accepted", status.accepted},
+                {"stale", status.stale},
+                {"dropped", status.dropped},
+                {"refused", status.refused},
+                {"uncertain", status.uncertain},
+                {"timeouts", status.timeouts},
+                {"deferred", status.deferred},
+                {"inserted", status.inserted},
+                {"started", status.started},
+                {"completed", status.completed},
+                {"interrupted", status.interrupted}};
+    }
+
     void ClientSession::events(const std::string& action) {
         auto& observations = sdk_.observations();
         if (action == "enable") {
@@ -112,7 +143,7 @@ namespace apps::codex_bridge_client {
             if (binding.conversation == "new" && !observations.status().binding.conversation.empty()) {
                 binding.conversation = observations.status().binding.conversation;
             }
-            observations.enable(std::move(binding));
+            observations.enable(std::move(binding), configuration_.source().reception());
         } else if (action == "disable") {
             observations.disable();
         } else if (action == "suspend") {
@@ -120,7 +151,7 @@ namespace apps::codex_bridge_client {
         } else if (action == "resume") {
             observations.resume();
         } else {
-            presenter_.bridgeEvent(observations.report());
+            presenter_.bridgeEvent(eventReport());
         }
     }
 

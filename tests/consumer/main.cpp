@@ -1,6 +1,6 @@
 #include <ai/openai/codex/frontend/CodexBridge.h>
+#include <ai/openai/codex/frontend/MqttSource.h>
 #include <ai/openai/codex/protocol/JsonLineFramer.h>
-
 #include <nlohmann/json.hpp>
 
 int main() {
@@ -17,5 +17,10 @@ int main() {
             failed = true;
         });
     ai::openai::codex::frontend::CodexBridge sdk({});
-    return received && !failed && sdk.observations().status().state == "disabled" ? 0 : 1;
+    const ai::agent::ObservationBinding binding{.conversation = "example"};
+    const ai::openai::codex::frontend::MqttSource mqtt{"mqtt", "sample"};
+    return binding.valid() && mqtt.reception().operation == "mqtt_wait" && received && !failed &&
+                   sdk.observations().status().state == "disabled"
+               ? 0
+               : 1;
 }
