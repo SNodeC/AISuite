@@ -43,35 +43,48 @@ The application owns HTTP client -> Anthropic provider -> catalog/service -> app
 
 ## External observations
 
-Use one controller and one MQTTMCP consumer for an application. Both native frontends use the same AISuite code. The bridge only routes requests, responses, notifications and approvals and owns the configured app-server transport. It keeps no event binding, conversation cache or turn scheduler. MQTTMCP runs independently of AISuite. The model never has to poll it.
+Use one authorized `codex-bridge-client` and one MQTTMCP consumer for an application. The installed `codex-mqtt-run` script starts and supervises the client, the existing bridge and an independently configured HTTP or HTTPS MQTTMCP. The broker runs separately. The bridge owns the configured app-server transport and routes requests, responses, notifications and approvals. It keeps no event binding, conversation cache or turn scheduler. MQTTMCP runs independently of AISuite. The model never has to poll it.
 
 ```text
-codex-manager → CodexUI ───────────┐
-                                    ├─ frontend SDK → codex-bridge → Codex app-server
-codex-mqtt-run → codex-bridge-client┘                                     │
-                                                   thread MCP connection │
-independent broker ↔ MQTTMCP ←────────────────────────────────────────────┘
+codex-bridge-client (AISuite observation handling)
+    ↕ private bridge connection
+codex-bridge
+    ↕ existing app-server transport
+Codex app-server
+    ↕ loaded thread's MCP connection
+MQTTMCP
+    ↕ MQTT
+independent broker
 ```
+
+`codex-manager` and CodexUI remain generic. CodexUI can connect to the bridge as an observer or explicitly take available control for ordinary work. It has no observation binding or automatic reception controls.
 
 ### Shared contract
 
-Use [ai/agent/Observation.h](../../src/ai/agent/Observation.h) for the application facts. The binding selects a conversation, an explicit source and disposition limits. `MqttSource` holds just the configured MCP server name, exact topic, wait and retained opt-in. The authorized operation is fixed to `mqtt_wait`. `Observation` carries source, reception ID, Unix milliseconds and a complete serialized source document. The document includes topic, byte length, QoS, retained and DUP flags, encoding and UTF-8 or canonical base64 payload. IDs belong to one reception process. A repeated payload, MQTT packet ID or DUP bit cannot establish global uniqueness.
+[ai/agent/Observation.h](../../src/ai/agent/Observation.h) defines the conversation, disposition and limits in `ObservationBinding`, plus `ObservationStatus` and the borrowed `Observation` with its source identity, reception ID, Unix milliseconds and serialized document. These types need no source configuration or protocol fields.
 
-The existing [Codex frontend](../../src/ai/openai/codex/frontend/Observations.h) owns one binding per SDK instance on the SNode.C loop. Use the already connected, controller-authorized `frontend::CodexBridge` (also available from `CodexAgent::backend()`). The ordinary facade and notification handlers remain installed. Register `onChange` before enabling. The receiver borrows the status and optional accepted observation only during the call. Remove the receiver before its captures expire. Use `status()` for structured facts and `report()` for the payload-free frontend report.
+The controller supplies a separate [MCP reception contract](../../src/ai/openai/codex/frontend/Observations.h). `frontend::McpSource` names the trusted server and operation, provides the arguments and optional preparation, identifies a document or timeout in a structured result and decodes authorized metadata. Preparation uses the supplied call and completion functions only inline or from the callbacks of those calls. Classification borrows the result and must have no side effects. An in-flight operation keeps its original classifier across rebinding. A revoked document is counted without decoding or displaying it.
+
+The concrete [frontend::MqttSource](../../src/ai/openai/codex/frontend/MqttSource.cpp) supplies the exact topic grant, finite `mqtt_wait`, interest checks, retained opt-in and publication validation. Its document preserves topic, original byte count, QoS, retained and DUP flags, encoding and UTF-8 or canonical base64 payload. IDs belong to one reception process. A repeated payload, MQTT packet ID or DUP bit cannot establish global uniqueness.
+
+The existing [Codex frontend](../../src/ai/openai/codex/frontend/Observations.h) owns one binding per SDK instance on the SNode.C loop. Use the already connected, controller-authorized `frontend::CodexBridge` (also available from `CodexAgent::backend()`). The ordinary facade and notification handlers remain installed. Register `onChange` before enabling. The receiver borrows the status and optional accepted observation only during the call. Remove the receiver before its captures expire. Use `status()` for structured facts. The CLI adds its own source settings when presenting this status.
 
 ```cpp
+#include <ai/openai/codex/frontend/CodexBridge.h>
+#include <ai/openai/codex/frontend/MqttSource.h>
+
+// Inside the authorized controller, with a connected sdk and an authorizedThreadId
 ai::agent::ObservationBinding binding;
 binding.conversation = authorizedThreadId;
-binding.source.server = "mqtt";
-binding.source.topic = "demo/in";
+ai::openai::codex::frontend::MqttSource mqtt{"mqtt", "demo/in"};
 binding.policy = "display";
 auto& observations = sdk.observations();
-observations.enable(binding);
+observations.enable(binding, mqtt.reception());
 ```
 
 | Operation | Effect |
 | --- | --- |
-| `enable(binding)` | Explicit grant. Validate the binding, controller, provider generation, conversation and source before receiving. A replacement invalidates the previous grant. |
+| `enable(binding, source)` | Explicit grant. Validate the binding, controller, provider generation, conversation and source before receiving. A replacement invalidates the previous grant. |
 | `suspend()` | Stop receiving and clear held data while keeping the configuration. |
 | `resume()` | Explicitly recheck a suspended binding, including control and the exact conversation. A failed creation needs a fresh decision. |
 | `disable()` | Invalidate event authority. Existing inference and source subscriptions continue. Use a separate interrupt to cancel inference. |
@@ -87,7 +100,7 @@ On the loaded thread the SDK issues `mcpServerStatus/list`, then `mcpServer/tool
 | `context` | Submit a named `function_call_output` through `thread/inject_items`. A later model request can include the data. |
 | `turn` | Explicitly permit `turn/start` with empty input and a named `toolOutput` when idle. Observe the actual turn ID and terminal notifications. A turn can cost money. |
 
-For both conversation policies the source is the server namespace and the name is `mqtt_wait`. There is no invented tool call or human prompt. Keep trusted processing instructions in the authorized application configuration or conversation. The runtime can use different inference providers. The [Responses profile](../codex/responses-profile.md#request-endpoint) maps named external data to a document for Anthropic. This is separate from Claude Code Channels.
+For MQTTMCP the output namespace is the configured server name and the operation is `mqtt_wait`. Keep trusted processing instructions in the authorized application configuration or conversation. Qualify external outputs separately for each runtime and provider before enabling either conversation policy. Use `display` when support is unknown or absent. The local Codex Responses fixture verifies outgoing named outputs and synthetic completion. The [Responses profile](../codex/responses-profile.md#request-endpoint) and its adapter test verify Anthropic document translation separately. Neither proves authenticated inference. Claude Code Channels is a separate harness mechanism.
 
 Ordinary submissions and interrupts pass through the same SDK. Active or cancelling turns defer automatic submission until terminal reconciliation and a fresh thread read. Reception can continue during a turn until a single observation is held. No further consuming wait runs while held. The provider has no atomic idle-only start and can steer an existing turn. Keep a single writer, including outside this bridge. Choose display only if exclusive submission cannot be assured.
 
@@ -172,13 +185,14 @@ Use these commands individually and inspect the resulting state. `--events` star
 The client signals readiness on the supervisor's private descriptor after admitting its first wait locally. This follows authenticated discovery and subscription checks. It does not guarantee a particular remote wait has arrived. Initial startup failure unwinds owned processes. A failed controller restart leaves owned services available. Service loss ends the deployment. Run the launcher in the foreground for a service supervisor such as systemd with a private environment, a short absolute profile path and a shutdown timeout sufficient for sequential child termination. Avoid restarting uncertain application actions automatically.
 
 1. With the controller running, send `events disable` and then `release` using the FIFO. Check the bridge role. Send `quit` or use `kill -USR1 "$supervisor"` to stop only this client. Write to the FIFO only with a running reader.
-2. Keep the services running. Open `codex-manager` with a separate interactive registration using the same home and the externally started Unix bridge socket. Choose **Claim control** in CodexUI. Use **External observations… → Load by ID** on the transport menu if the thread is absent from Threads. Select it, configure the same source and explicitly enable. There is no transfer of the earlier grant.
-3. Disable and release in the UI. Allow any previous wait to expire. While the client is stopped replace `event-thread="new"` in `client.conf` with the exact quoted ID. Choose `event-policy="context"` or `event-policy="turn"` only if authorized. Use `kill -USR2 "$supervisor"` and wait for confirmation. A refused restart never displaces a controller.
+2. Keep the services running. Use an external bridge profile in `codex-manager` pointing to the existing Unix socket. CodexUI may observe or use **Claim control** for ordinary conversation work after release. It inherits no event authority. Tool-output-only threads can be missing from the browser even when the runtime can read them. CodexUI has no added lookup by ID. Do not invent a user message to force discovery.
+3. Release control in CodexUI or close its connection. Let the old consuming request drain. While the client is stopped replace `event-thread="new"` in `client.conf` with the exact quoted ID. Choose `event-policy="context"` or `event-policy="turn"` only if authorized and qualified. Use `kill -USR2 "$supervisor"` and wait for confirmation. A refused restart leaves the other controller in place.
+
 4. Use `kill -TERM "$supervisor"` followed by `wait "$supervisor"` for full shutdown. Only processes started by the launcher are stopped. If both services are external, the launcher exits with the last client. Run it again for a new controller.
 
-### Interactive example
+### Codex-owned stdio alternative
 
-For a standalone interactive profile use `codex-manager` and **New profile** with a dedicated Codex home, the local managed bridge and bridge-owned stdio app-server. Before **Start & open**, add the following entry to that home's `config.toml`, replacing the executable with its absolute installed path. Use this instead of the HTTP entry, with the same independent broker as above.
+For a separate deployment with Codex-owned stdio, replace the entire server entry in the dedicated `config.toml` with the following. Substitute the absolute installed executable path. Use the same independent broker as above. Stop any previous deployment of this consumer before starting it here.
 
 ```toml
 [mcp_servers.mqtt]
@@ -187,7 +201,7 @@ args = ["--config-file", "/dev/null", "in-mqtt", "remote", "--host", "127.0.0.1"
 tool_timeout_sec = 15
 ```
 
-Open a dedicated thread, claim control and choose **External observations…** on the transport menu. Check the exact ID, enter `mqtt` and `demo/in`, choose **Display only** and **Enable**. Use the independent publish command above. Inspect the latest document and counters. Suspend and resume, or disable to edit the binding. **Insert external context** supplies data without requesting inference. **Automatically start a turn when idle** explicitly permits activation. Closing the dialog leaves handling intact. Use normal model authorization and approvals. The manager remains the interactive launcher.
+Use `codex-mqtt-run "$profile" stdio` with the same bridge and client configuration. The launcher skips standalone MQTTMCP and the app-server starts the configured subprocess. For ordinary interactive MCP use, a managed profile in `codex-manager` can also use this server entry. Only the authorized CLI controller runs observation handling.
 
 ## Configuration
 
