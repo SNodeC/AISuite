@@ -51,3 +51,8 @@ endif()
 install(TARGETS codex-bridge-client RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
                                             COMPONENT aisuite
 )
+install(
+    PROGRAMS codex-mqtt-run
+    DESTINATION ${CMAKE_INSTALL_BINDIR}
+    COMPONENT aisuite
+)

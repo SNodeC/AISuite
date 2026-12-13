@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
+# Supervise one private installation. Only the client interprets commands.
+set +x
+set -eu
+umask 077
+fail() { printf 'codex-mqtt-run: %s\n' "$*" >&2; exit 1; }
+[[ $# == 2 || ( $# == 3 && $3 == external ) ]] ||
+    fail "usage: codex-mqtt-run PROFILE URL|external|stdio [external]"
+cd -P -- "$1" || fail "cannot select profile"
+endpoint=$2
+external=${3:-}
+export XDG_RUNTIME_DIR="$PWD/run"
+socket=$XDG_RUNTIME_DIR/codex-bridge.sock
+commands=$XDG_RUNTIME_DIR/commands
+ready=$XDG_RUNTIME_DIR/ready
+mqtt= bridge= client= restart= stop= pipes=
+for tool in flock stat mkfifo grep codex-bridge-client; do
+    command -v "$tool" >/dev/null || fail "missing $tool"
+done
+private_directory() {
+    [[ -d $1 && -O $1 && ! -L $1 && $(stat -c %a -- "$1") == 700 ]] ||
+        fail "expected an owned private directory (0700)"
+}
+private_directory "$PWD"
+[[ -d $XDG_RUNTIME_DIR ]] || mkdir -- "$XDG_RUNTIME_DIR"
+private_directory "$XDG_RUNTIME_DIR"
+exec 9<"$XDG_RUNTIME_DIR"
+flock -n 9 || fail "profile already supervised"
+[[ -r client.conf ]] || fail "missing client.conf"
+if [[ -z $external ]]; then
+    command -v codex-bridge >/dev/null || fail "missing codex-bridge"
+    [[ -r bridge.conf ]] || fail "missing bridge.conf"
+    [[ ! -e $socket && ! -L $socket ]] || fail "bridge socket already exists"
+fi
+
+stop_owned() {
+    local pid=$1 i
+    if [[ -n $pid ]] && jobs -pr | grep -Fxq "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || :
+        for ((i=0; i<100; ++i)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.05
+        done
+        if jobs -pr | grep -Fxq "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || :
+        fi
+        wait "$pid" 2>/dev/null || :
+    fi
+}
+cleanup() {
+    trap - EXIT
+    trap '' TERM INT HUP USR1 USR2
+    stop_owned "$client"
+    stop_owned "$bridge"
+    stop_owned "$mqtt"
+    if [[ -n $pipes ]]; then
+        rm -f -- "$commands" "$ready"
+    fi
+}
+check_running() {
+    local result=0
+    if [[ -n $1 ]] && ! kill -0 "$1" 2>/dev/null; then
+        wait "$1" || result=$?
+        fail "$2 exited during startup ($result)"
+    fi
+}
+check_services() {
+    check_running "$mqtt" mqttmcp
+    check_running "$bridge" codex-bridge
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT HUP
+trap 'stop=yes' USR1
+trap 'restart=yes' USR2
+mkfifo -- "$commands" || fail "command path occupied"
+if ! mkfifo -- "$ready"; then
+    rm -f -- "$commands"
+    fail "readiness path occupied"
+fi
+pipes=yes
+case $endpoint in
+    stdio|external) ;;
+    http://*/mcp|https://*/mcp)
+        command -v curl >/dev/null || fail "missing curl"
+        command -v mqttmcp >/dev/null || fail "missing mqttmcp"
+        [[ -r mqttmcp.conf ]] || fail "missing mqttmcp.conf"
+        probe() {
+            curl -q --noproxy '*' -s -o /dev/null --max-time 1 -w '%{http_code}' -- "$endpoint"
+        }
+        code=0
+        probe >/dev/null || code=$?
+        [[ $code == 7 ]] || fail "MCP endpoint occupied or inaccessible"
+        mqttmcp --config-file "$PWD/mqttmcp.conf" --daemonize=false 9<&- &
+        mqtt=$!
+        until [[ $(probe || :) == 401 ]]; do
+            check_services
+            (( SECONDS < 15 )) || fail "MQTTMCP HTTP readiness timed out"
+            sleep 0.1
+        done ;;
+    *) fail "invalid MCP endpoint" ;;
+esac
+if [[ -z $external ]]; then
+    codex-bridge --config-file "$PWD/bridge.conf" --daemonize=false codex-bridge local --sun-path "$socket" 9<&- &
+    bridge=$!
+    until [[ -S $socket ]]; do
+        check_services
+        (( SECONDS < 25 )) || fail "bridge socket readiness timed out"
+        sleep 0.1
+    done
+fi
+start_controller() {
+    local signal deadline=$((SECONDS+30))
+    exec 7<>"$ready"
+    codex-bridge-client --config-file "$PWD/client.conf" --daemonize=false codex-client --events --event-ready-fd 3 \
+        <>"$commands" 3>&7 7>&- 9<&- &
+    client=$!
+    until read -r -t 0.2 signal <&7 && [[ $signal == ready ]]; do
+        check_services
+        if ! kill -0 "$client" 2>/dev/null || (( SECONDS >= deadline )); then
+            stop_owned "$client"
+            client=
+            exec 7>&-
+            echo "controller stopped before readiness or timed out" >&2
+            return 1
+        fi
+    done
+    exec 7>&-
+    echo "controller ready" >&2
+}
+start_controller || fail "initial controller startup failed"
+while [[ -n $mqtt$bridge$client ]]; do
+    if [[ -n $stop && -n $client ]]; then
+        stop_owned "$client"
+        client=
+        echo "controller stopped" >&2
+    fi
+    stop=
+    if [[ -n $restart && -z $client ]]; then
+        if ! start_controller; then
+            echo "controller restart failed, services retained for handover" >&2
+        fi
+    fi
+    restart=
+    result=0
+    wait -n -p ended || result=$?
+    if [[ -n ${ended:-} ]]; then
+        case $ended in
+            "$mqtt") mqtt=; fail "mqttmcp exited ($result)" ;;
+            "$bridge") bridge=; fail "codex-bridge exited ($result)" ;;
+            "$client")
+                client=
+                echo "controller stopped ($result)" >&2
+                if (( result != 0 )); then
+                    echo "controller failed, services retained for handover" >&2
+                fi ;;
+        esac
+    fi
+done

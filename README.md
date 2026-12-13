@@ -147,7 +147,7 @@ For ready-made applications, see **[Codex(W)UI](https://github.com/SNodeC/CodexU
 - `AISuite::Anthropic` — Native Anthropic Messages API provider; optional at build time.
 - `@snodec/codex-frontend` — Framework-neutral TypeScript frontend proxy, connection lifecycle and generated protocol declarations.
 - `codex-bridge` — Multi-client bridge application; optional integrated HTTP/WebSocket listener.
-- `codex-bridge-client` — Interactive SNode.C frontend client.
+- `codex-bridge-client` — Interactive SNode.C frontend and [unattended observation controller](docs/guides/agent-providers.md#external-observations). The installed `codex-mqtt-run` script supervises one private deployment.
 
 #### One schema, two typed frontends
 
