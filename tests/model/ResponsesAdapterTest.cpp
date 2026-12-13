@@ -142,7 +142,7 @@ int main() {
     };
     run("external observation", [&] {
         auto wire = request();
-        const std::string data = R"({"topic":"in","encoding":"base64","payload":"AP8="})";
+        const std::string data = R"({"topic":"in","encoding":"base64","bytes":2,"payload":"AP8="})";
         wire["input"][1] = {{"type", "function_call_output"}, {"namespace", "mqtt"}, {"name", "mqtt_wait"}, {"output", data}};
         const auto parsed = c::parseResponsesRequest(wire);
         const auto& document = std::get<n::Document>(parsed.request.messages.at(0).content.at(0));
@@ -151,10 +151,20 @@ int main() {
             ai::providers::anthropic::prepareRequest(parsed.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}})
                 .body;
         const auto& block = body.at("messages").at(0).at("content").at(0);
-        test.expect(block.at("type") == "document" && block.at("source").at("data") == data &&
+        test.expect(body.at("messages").size() == 1 && body.at("messages").at(0).at("content").size() == 1 &&
+                        block.at("type") == "document" && block.at("source").at("data") == data &&
                         block.at("source").at("media_type") == "text/plain" && !block.contains("tool_use_id") &&
                         parsed.request.instructions == "Code carefully\n\nPreserve changes",
                     "Anthropic receives external data without a fabricated tool call or changed instructions");
+        wire["input"].push_back({{"type", "function_call_output"}, {"namespace", "mqtt"}, {"name", "mqtt_wait"}, {"output", "next"}});
+        const auto batch = c::parseResponsesRequest(wire);
+        const auto native =
+            ai::providers::anthropic::prepareRequest(batch.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}})
+                .body;
+        const auto& blocks = native.at("messages").at(0).at("content");
+        test.expect(native.at("messages").size() == 1 && blocks.size() == 2 && blocks.at(0) == block &&
+                        blocks.at(1).at("type") == "document" && blocks.at(1).at("source").at("data") == "next",
+                    "injected and turn outputs remain distinct documents without extra text or messages");
     });
     run("request profile", [&] {
         const auto parsed = c::parseResponsesRequest(request());
