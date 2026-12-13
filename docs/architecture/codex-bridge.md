@@ -581,6 +581,8 @@ Frontend listeners are optional users of the same `CodexBridge`. A SNode.C appli
 
 Remote clients use a required frontend proxy SDK. It exposes the same generated datatype names, request/notification methods, callback signatures, and server-request response operations as the `CodexBridge` backend SDK. Its implementation only wraps outgoing native JSON-RPC in bridge envelopes and unwraps incoming envelopes before invoking the same callbacks.
 
+Frontend callback registrations keep their callable state across invocations. Replacement or removal during a callback takes effect for the next dispatch, including nested dispatch. The active invocation keeps its registration alive and the observation receiver gets a separate status snapshot. Presentation exceptions are contained at dispatch. One-shot typed responses remain owned by the pending request until extraction.
+
 The proxy may additionally expose bridge connection, role, controller handoff, and transport telemetry. It contains no reducer, snapshots, reconciliation rules, retained Codex objects, or additional authority model. Backend SDK and frontend proxy SDK differ in transport, not in the Codex API presented to their users.
 
 Both SDKs provide typed responses to app-server-initiated requests in addition to typed handlers. A response takes the stable JSON-RPC ID from the typed request object and serializes the typed response payload without introducing a bridge-owned request identity. Explicit typed error responses are available as well.
