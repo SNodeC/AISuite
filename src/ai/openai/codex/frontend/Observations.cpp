@@ -274,38 +274,37 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::checkSource() {
+        const auto ready = [this, epoch = epoch_](std::string error) {
+            if (epoch == epoch_ && authorized()) {
+                if (!error.empty()) {
+                    refuse(std::move(error));
+                } else if (pending_ == Pending::None && !held_) {
+                    status_.state = "receiving";
+                    request<McpServerToolCall>(
+                        tool(source_->operation, source_->arguments),
+                        [this](const Json& result) {
+                            receive(result);
+                        },
+                        source_->classify);
+                    changed();
+                }
+            }
+        };
         if (const auto source = source_; source->prepare) {
-            source->prepare(
-                status_.state == "checking",
-                [this, epoch = epoch_](std::string name, Json args, auto callback) {
-                    if (epoch == epoch_) {
-                        request<McpServerToolCall>(tool(std::move(name), std::move(args)), std::move(callback));
-                    }
-                },
-                [this, epoch = epoch_](std::string error) {
-                    if (epoch == epoch_) {
-                        if (error.empty()) {
-                            wait();
-                        } else {
-                            refuse(std::move(error));
+            try {
+                source->prepare(
+                    status_.state == "checking",
+                    [this, epoch = epoch_](std::string name, Json args, auto callback) {
+                        if (epoch == epoch_) {
+                            request<McpServerToolCall>(tool(std::move(name), std::move(args)), std::move(callback));
                         }
-                    }
-                });
+                    },
+                    ready);
+            } catch (...) {
+                ready("invalid observation response");
+            }
         } else {
-            wait();
-        }
-    }
-
-    void Observations::wait() {
-        if (authorized() && pending_ == Pending::None && !held_) {
-            status_.state = "receiving";
-            request<McpServerToolCall>(
-                tool(source_->operation, source_->arguments),
-                [this](const Json& result) {
-                    receive(result);
-                },
-                source_->classify);
-            changed();
+            ready({});
         }
     }
 

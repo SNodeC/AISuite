@@ -69,7 +69,6 @@ namespace ai::openai::codex::frontend {
         void discover();
         void checkSource();
         nlohmann::json tool(std::string name, nlohmann::json arguments) const;
-        void wait();
         void receive(const nlohmann::json& result);
         void rearm();
         void disposition();

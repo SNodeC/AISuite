@@ -1047,6 +1047,23 @@ int main(int argc, char** argv) {
     reply(nearExpiry);
     const auto dropped = events.status().dropped;
     notification("turn/completed", {{"turn", {{"id", "busy"}, {"status", "completed"}}}});
+    const auto prepareAfterCooldown = [&](bool replace) {
+        binding.policy = "display";
+        fixture.prepare = [&, replace](bool initial, Source::Call, Source::Ready done) {
+            if (initial) {
+                done({});
+            } else {
+                if (replace) {
+                    events.enable(binding, source.reception());
+                    core::SNodeC::stop();
+                }
+                throw std::runtime_error("cooldown preparation failed");
+            }
+        };
+        armFixture();
+        reply(sample("cooldown"));
+    };
+    const auto beforeCooldown = events.status().refused;
     [[maybe_unused]] auto reconcile = core::timer::Timer::singleshotTimer(
         [&] {
             thread("idle");
@@ -1069,7 +1086,16 @@ int main(int argc, char** argv) {
                     test.expect(requests.back().at("method") == "thread/read",
                                 "next observation reaches eligibility without a second terminal");
                     events.disable();
-                    core::SNodeC::stop();
+                    thread("idle");
+                    prepareAfterCooldown(false);
+                    events.onChange([&](const auto& current, const auto*) {
+                        if (current.state == "suspended") {
+                            events.onChange({});
+                            test.expect(current.reason == "invalid observation response" && current.refused == beforeCooldown + 1,
+                                        "a current preparation failure after cooldown is reported once");
+                            prepareAfterCooldown(true);
+                        }
+                    });
                 }
             });
         },
@@ -1081,5 +1107,8 @@ int main(int argc, char** argv) {
         },
         3.0);
     core::SNodeC::start(utils::Timeval(1.0));
+    test.expect(events.status().state == "checking" && events.status().refused == beforeCooldown + 1 &&
+                    requests.back().at("method") == "thread/read",
+                "a retired preparation exception after cooldown leaves the replacement in control");
     return test.result();
 }
