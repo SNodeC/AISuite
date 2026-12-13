@@ -110,23 +110,28 @@ if [[ -z $external ]]; then
     done
 fi
 start_controller() {
-    local signal deadline=$((SECONDS+30))
+    local signal result=0 deadline=$((SECONDS+30))
     exec 7<>"$ready"
     codex-bridge-client --config-file "$PWD/client.conf" --daemonize=false codex-client --events --event-ready-fd 3 \
         <>"$commands" 3>&7 7>&- 9<&- &
     client=$!
-    until read -r -t 0.2 signal <&7 && [[ $signal == ready ]]; do
+    until [[ -z $client ]] || { read -r -t 0.2 signal <&7 && [[ $signal == ready ]]; }; do
         check_services
-        if ! kill -0 "$client" 2>/dev/null || (( SECONDS >= deadline )); then
+        if ! kill -0 "$client" 2>/dev/null; then
+            wait "$client" || result=$?
+            echo "controller exited before readiness ($result)" >&2
+            client=
+        elif (( SECONDS >= deadline )); then
+            echo "controller readiness timed out" >&2
             stop_owned "$client"
             client=
-            exec 7>&-
-            echo "controller stopped before readiness or timed out" >&2
-            return 1
         fi
     done
     exec 7>&-
-    echo "controller ready" >&2
+    if [[ -n $client ]]; then
+        echo "controller ready" >&2
+    fi
+    [[ -n $client ]]
 }
 start_controller || fail "initial controller startup failed"
 while [[ -n $mqtt$bridge$client ]]; do

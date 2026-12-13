@@ -313,7 +313,9 @@ client.threadList(params, [](ThreadListResponse& result) {
 });
 ```
 
-The frontend SDK owns only outstanding callback correlation, local connection identity, current controller role, typed handlers, and raw JSON hooks. It owns no thread history, reconstructed activity, retained pending request, account or configuration cache, model cache, or other Codex domain state.
+The frontend SDK owns callback correlation, local connection identity, current controller role, typed handlers and raw JSON hooks. Its optional [external observation binding](../guides/agent-providers.md#external-observations) retains one explicitly authorized source and destination, local counters, lifecycle checks and at most one consumed observation pending disposition. It keeps no Codex history or domain cache. The server-side routing SDK has no observation binding.
+
+The native frontend reserves request IDs starting with `observation:` for this path. It excludes both directions of those messages from raw presentation before callback dispatch, even if a disconnect has already retired the callback. A consuming result may arrive after controller release. Only an authorized, current binding receives content through `observations().onChange()`. Ordinary app-server traffic retains its normal diagnostic path. This is a local presentation rule within a trusted deployment. It cannot revoke a remote consume or erase previously authorized conversation history.
 
 ### Reusable client transport binding
 
@@ -898,7 +900,7 @@ The client CLI does not need a handwritten command for every generated method to
 
 Both applications register a `utils::SubCommand` before `core::SNodeC::init()`. Their application options cover only Codex-specific semantics. Socket addresses, ports, Unix paths, TLS material, RFCOMM settings, retry, reconnect, timeouts, and queue behavior remain native SNode.C instance configuration.
 
-`codex-bridge-client` implements the interactive `help`, `quit`, `reconnect`, `watch`, `snapshot`, `replay`, `acquire`, `release`, `threads`, `start`, `resume`, `new`, `read`, `turn`, `interrupt`, and `raw` command grammar. Commands that map to app-server operations use generated typed SDK calls and asynchronous callbacks. `raw` provides direct native JSON-RPC access. `watch` controls notification presentation only. `snapshot` performs a transient fresh query and `replay` does not claim a bridge-owned retained event log.
+`codex-bridge-client` implements the interactive `help`, `quit`, `reconnect`, `watch`, `events`, `snapshot`, `replay`, `acquire`, `release`, `threads`, `start`, `resume`, `new`, `read`, `turn`, `interrupt`, and `raw` command grammar. Commands that map to app-server operations use generated typed SDK calls and asynchronous callbacks. The `events` commands control the frontend binding. With `codex-client --events` the client acquires unowned control at startup and stays alive at stdin EOF. Without it, EOF still ends the session. `raw` provides direct native JSON-RPC access. `watch` controls notification presentation only. `snapshot` performs a transient fresh query and `replay` does not claim a bridge-owned retained event log.
 
 Standard input is nonblocking and integrated with the SNode.C event loop. Explicit reconnect terminates the selected native client flow and waits for its asynchronous termination before starting the next connection cycle. JSON mode emits exactly one compact object per line to stdout and explicitly flushes each line; diagnostics remain on stderr. This permits interactive use through pipes without requiring `stdbuf` or waiting for process exit.
 
