@@ -100,14 +100,14 @@ namespace ai::openai::codex::frontend {
                               });
     }
     void CodexAgent::onEvent(Receiver receiver) {
-        receiver_ = std::move(receiver);
+        receiver_ = receiver ? std::make_shared<Receiver>(std::move(receiver)) : nullptr;
     }
     CodexBridge& CodexAgent::backend() noexcept {
         return bridge_;
     }
     void CodexAgent::emit(const a::Event& event) {
-        const auto receiver = receiver_;
-        if (receiver)
-            receiver(event);
+        if (const auto receiver = receiver_) {
+            (*receiver)(event);
+        }
     }
 } // namespace ai::openai::codex::frontend

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
@@ -68,26 +69,12 @@ namespace ai::openai::codex::frontend {
 
         template <typename Operation>
         void onServerRequest(EventHandler<Operation> handler) {
-            registerServerRequestHandler(
-                Operation::method,
-                [handler = std::move(handler)](nlohmann::json message) mutable {
-                    typename Operation::Params request(std::move(message));
-                    if (handler) {
-                        handler(request);
-                    }
-                });
+            registerHandler<Operation>(serverRequestHandlers_, std::move(handler));
         }
 
         template <typename Operation>
         void onServerNotification(EventHandler<Operation> handler) {
-            registerServerNotificationHandler(
-                Operation::method,
-                [handler = std::move(handler)](nlohmann::json message) mutable {
-                    typename Operation::Params notification(std::move(message));
-                    if (handler) {
-                        handler(notification);
-                    }
-                });
+            registerHandler<Operation>(serverNotificationHandlers_, std::move(handler));
         }
 
         template <typename Operation>
@@ -171,6 +158,21 @@ namespace ai::openai::codex::frontend {
         using PendingHandler = std::function<void(nlohmann::json)>;
         using EventDispatcher = std::function<void(nlohmann::json)>;
 
+        using Handlers = std::unordered_map<std::string, std::shared_ptr<EventDispatcher>>;
+
+        template <typename Operation>
+        static void registerHandler(Handlers& handlers, EventHandler<Operation> handler) {
+            const std::string method(Operation::method);
+            if (handler) {
+                handlers[method] = std::make_shared<EventDispatcher>([handler = std::move(handler)](nlohmann::json message) {
+                    typename Operation::Params params(std::move(message));
+                    handler(params);
+                });
+            } else {
+                handlers.erase(method);
+            }
+        }
+
         friend class Observations;
         struct Pending {
             PendingHandler handler;
@@ -198,18 +200,16 @@ namespace ai::openai::codex::frontend {
         bool sendServerError(const nlohmann::json& id, int code, std::string_view message, nlohmann::json data);
         bool sendAppServerMessage(const nlohmann::json& message);
         bool sendBridgeCommand(nlohmann::json command);
-        void registerServerRequestHandler(std::string_view method, EventDispatcher handler);
-        void registerServerNotificationHandler(std::string_view method, EventDispatcher handler);
         void updateBridgeState(const nlohmann::json& message);
         void failPending(std::string_view reason, int code) noexcept;
 
         Observations observations_;
-        Sender sender_;
-        RawHandler rawHandler_;
-        BridgeEventHandler bridgeEventHandler_;
+        std::shared_ptr<Sender> sender_;
+        std::shared_ptr<RawHandler> rawHandler_;
+        std::shared_ptr<BridgeEventHandler> bridgeEventHandler_;
         std::unordered_map<std::string, Pending> pending_;
-        std::unordered_map<std::string, EventDispatcher> serverRequestHandlers_;
-        std::unordered_map<std::string, EventDispatcher> serverNotificationHandlers_;
+        Handlers serverRequestHandlers_;
+        Handlers serverNotificationHandlers_;
         std::optional<std::string> connectionId_;
         std::optional<std::string> controllerConnectionId_;
         std::optional<protocol::Role> role_;

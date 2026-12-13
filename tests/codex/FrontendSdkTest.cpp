@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,25 @@ namespace {
         std::string closeReason;
         std::size_t closeCount = 0;
         bool acceptWrites = true;
+    };
+
+    struct Diagnostic {
+        explicit Diagnostic(int& calls)
+            : calls(calls) {
+        }
+
+        Diagnostic(const Diagnostic& other)
+            : calls(other.calls) {
+            throw std::runtime_error("registered diagnostic must not be copied");
+        }
+        Diagnostic(Diagnostic&&) = default;
+
+        void operator()(ai::openai::codex::protocol::AppServerDirection, const nlohmann::json&) {
+            ++calls;
+            throw std::runtime_error("diagnostic failed");
+        }
+
+        int& calls;
     };
 } // namespace
 
@@ -207,6 +227,101 @@ int main() {
     connection.detach(endpoint, "duplicate detach");
     test.expect(disconnected == 1, "duplicate detach does not repeat the disconnect callback");
     test.expect(failures == 0 && endpoint.closeCount == 0, "normal detach is not misclassified as failure or local close");
+
+    using Json = nlohmann::json;
+    frontend::CodexBridge callbacks([](const Json&) {
+        return true;
+    });
+    std::vector<int> calls;
+    callbacks.onBridgeEvent([&, n = 0](const Json&) mutable {
+        calls.push_back(++n);
+        if (n == 2) {
+            callbacks.onBridgeEvent({});
+        }
+    });
+    callbacks.receive({{"kind", "bridge.connection"}, {"event", "opened"}, {"connectionId", "frontend"}, {"role", "controller"}});
+    callbacks.receive({{"kind", "bridge.provider"}, {"state", "ready"}, {"providerGeneration", 1}});
+    callbacks.receive({{"kind", "bridge.diagnostic"}});
+    test.expect(calls == std::vector<int>{1, 2}, "bridge event handler preserves mutable state and can unregister itself");
+
+    calls.clear();
+    callbacks.onRawJson([&, n = 0](auto, const Json&) mutable {
+        calls.push_back(++n);
+        if (n == 2) {
+            callbacks.onRawJson([&](auto, const Json&) {
+                calls.push_back(3);
+                callbacks.onRawJson({});
+            });
+        }
+    });
+    const auto command = callbacks.threadList(params, {});
+    callbacks.receive({{"kind", "appserver"}, {"payload", {{"id", command}, {"result", Json::object()}}}});
+    const Json started{{"kind", "appserver"}, {"payload", {{"method", "turn/started"}, {"params", Json::object()}}}};
+    callbacks.receive(started);
+    callbacks.receive(started);
+    test.expect(calls == std::vector<int>{1, 2, 3}, "the same raw registration receives both directions until replaced");
+    callbacks.onRawJson({});
+
+    calls.clear();
+    callbacks.onTurnStarted([&, n = 0](auto&) mutable {
+        calls.push_back(++n);
+        if (n == 2) {
+            callbacks.onTurnStarted({});
+        }
+    });
+    callbacks.receive(started);
+    callbacks.receive(started);
+    callbacks.receive(started);
+    test.expect(calls == std::vector<int>{1, 2}, "typed notification registration is stable until unregistration");
+    calls.clear();
+    std::vector<Json> replies;
+    callbacks.setSender([&](const Json& envelope) {
+        replies.push_back(envelope.at("payload"));
+        return true;
+    });
+    callbacks.onCommandExecutionRequestApproval([&, n = 0](auto&) mutable {
+        calls.push_back(++n);
+        if (n == 2) {
+            callbacks.onCommandExecutionRequestApproval({});
+        }
+        throw std::runtime_error("decline this request");
+    });
+    for (int id : {71, 72, 73}) {
+        callbacks.receive({{"kind", "appserver"},
+                           {"payload", {{"id", id}, {"method", "item/commandExecution/requestApproval"}, {"params", Json::object()}}}});
+    }
+    test.expect(calls == std::vector<int>{1, 2} && replies.size() == 3 && replies[0].at("error").at("code") == -32603 &&
+                    replies[2].at("error").at("code") == -32601,
+                "typed request callback keeps its state, throws safely and unregisters to the normal refusal path");
+
+    int diagnostics = 0;
+    int completions = 0;
+    callbacks.onRawJson(Diagnostic(diagnostics));
+    try {
+        const auto id = callbacks.threadList(params, [&](const auto& response) {
+            if (response) {
+                ++completions;
+            }
+        });
+        callbacks.receive({{"kind", "appserver"}, {"payload", {{"id", id}, {"result", {{"data", Json::array()}}}}}});
+    } catch (...) {
+        test.expect(false, "raw presentation cannot throw into transport or response processing");
+    }
+    test.expect(diagnostics == 2 && completions == 1, "throwing diagnostic cannot suppress either direction or typed completion");
+    callbacks.onRawJson({});
+    int sent = 0;
+    callbacks.setSender([&, n = 0](const Json&) mutable {
+        if (++n == 2) {
+            callbacks.setSender({});
+        }
+        sent = n;
+        return true;
+    });
+    test.expect(callbacks.claimController() && callbacks.releaseController() && !callbacks.claimController() && sent == 2,
+                "a transport registration survives through its own removal");
+
+    callbacks.transportDisconnected("test");
+    test.expect(completions == 1, "successful response is no longer pending at teardown");
 
     connection.shutdown();
     return test.result();

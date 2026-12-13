@@ -35,14 +35,14 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::onChange(agent::ObservationReceiver receiver) {
-        receiver_ = std::move(receiver);
+        receiver_ = receiver ? std::make_shared<agent::ObservationReceiver>(std::move(receiver)) : nullptr;
     }
 
     void Observations::changed(const agent::Observation* observation) {
         try {
             if (const auto receiver = receiver_) {
                 const auto snapshot = status_;
-                receiver(snapshot, observation);
+                (*receiver)(snapshot, observation);
             }
         } catch (...) {
             std::clog << "codex-bridge-client: observation callback failed\n";
@@ -92,11 +92,15 @@ namespace ai::openai::codex::frontend {
 
     void Observations::resume() {
         if (status_.state == "suspended" && (status_.binding.conversation != "new" || pending_ == Pending::Creation)) {
-            enable(status_.binding, source_);
+            bind(status_.binding, source_);
         }
     }
 
     void Observations::enable(agent::ObservationBinding binding, McpSource source) {
+        bind(std::move(binding), std::make_shared<McpSource>(std::move(source)));
+    }
+
+    void Observations::bind(agent::ObservationBinding binding, std::shared_ptr<McpSource> source) {
         // The retiring receiver may synchronously replace or disarm the binding.
         const auto next = epoch_ + 1;
         if (status_.active()) {
@@ -116,8 +120,8 @@ namespace ai::openai::codex::frontend {
             status_.reason.clear();
             if (status_.binding.conversation == "new" && !status_.binding.workspace.starts_with('/')) {
                 refuse("new conversation requires a separate absolute workspace");
-            } else if (!status_.binding.valid() || source_.server.empty() || source_.operation.empty() || !source_.arguments.is_object() ||
-                       !source_.classify || !source_.decode) {
+            } else if (!status_.binding.valid() || source_->server.empty() || source_->operation.empty() ||
+                       !source_->arguments.is_object() || !source_->classify || !source_->decode) {
                 refuse("invalid observation binding");
             } else if (!authorized()) {
                 refuse("ready provider and controller required");
@@ -242,37 +246,41 @@ namespace ai::openai::codex::frontend {
 
     void Observations::discover() {
         const auto& b = status_.binding;
-        request<McpServerStatusList>({{"threadId", b.conversation}, {"serverName", source_.server}}, [this](const Json& result) {
+        request<McpServerStatusList>({{"threadId", b.conversation}, {"serverName", source_->server}}, [this](const Json& result) {
             const bool found = std::ranges::any_of(result.at("data"), [this](const Json& server) {
-                return server.at("name") == source_.server && server.at("tools").contains(source_.operation);
+                return server.at("name") == source_->server && server.at("tools").contains(source_->operation);
             });
             if (found) {
                 checkSource();
             } else {
-                refuse(source_.operation + " unavailable");
+                refuse(source_->operation + " unavailable");
             }
         });
     }
 
     Json Observations::tool(std::string name, Json arguments) const {
         return {{"threadId", status_.binding.conversation},
-                {"server", source_.server},
+                {"server", source_->server},
                 {"tool", std::move(name)},
                 {"arguments", std::move(arguments)}};
     }
 
     void Observations::checkSource() {
-        if (const auto prepare = source_.prepare) {
-            prepare(
+        if (const auto source = source_; source->prepare) {
+            source->prepare(
                 status_.state == "checking",
-                [this](std::string name, Json args, auto callback) {
-                    request<McpServerToolCall>(tool(std::move(name), std::move(args)), std::move(callback));
+                [this, epoch = epoch_](std::string name, Json args, auto callback) {
+                    if (epoch == epoch_) {
+                        request<McpServerToolCall>(tool(std::move(name), std::move(args)), std::move(callback));
+                    }
                 },
-                [this](std::string error) {
-                    if (error.empty()) {
-                        wait();
-                    } else {
-                        refuse(std::move(error));
+                [this, epoch = epoch_](std::string error) {
+                    if (epoch == epoch_) {
+                        if (error.empty()) {
+                            wait();
+                        } else {
+                            refuse(std::move(error));
+                        }
                     }
                 });
         } else {
@@ -284,40 +292,44 @@ namespace ai::openai::codex::frontend {
         if (authorized() && pending_ == Pending::None && !held_) {
             status_.state = "receiving";
             request<McpServerToolCall>(
-                tool(source_.operation, source_.arguments),
+                tool(source_->operation, source_->arguments),
                 [this](const Json& result) {
                     receive(result);
                 },
-                source_.classify);
+                source_->classify);
             changed();
         }
     }
 
     void Observations::receive(const Json& result) {
         const auto& b = status_.binding;
-        const auto outcome = source_.classify(result);
+        const auto source = source_;
+        const auto epoch = epoch_;
+        const auto outcome = source->classify(result);
         if (outcome.timeout) {
             ++status_.timeouts;
             checkSource();
         } else if (outcome.document) {
-            agent::Observation observation{source_.server, {}, 0, outcome.document->dump()};
+            agent::Observation observation{source_->server, {}, 0, outcome.document->dump()};
             std::string rejection;
             if (observation.content.size() > static_cast<std::size_t>(b.maxBytes)) {
                 rejection = "size limit";
             } else if (b.policy != "display" && observation.content.size() > MaxDocumentBytes) {
                 rejection = "Codex document limit";
             } else {
-                rejection = source_.decode(*outcome.document, observation);
+                rejection = source->decode(*outcome.document, observation);
                 const auto now = nowMs();
                 if (rejection.empty() && (observation.receivedMs > now || observation.receivedMs < now - b.maxAgeMs)) {
                     rejection = "outside observation lifetime";
                 }
             }
-            if (!status_.admit(std::move(rejection))) {
+            if (epoch != epoch_) {
+                ++status_.stale;
+                changed();
+            } else if (!status_.admit(std::move(rejection))) {
                 rearm();
             } else {
                 status_.state = "processing";
-                const auto epoch = epoch_;
                 changed(&observation);
                 if (epoch == epoch_ && authorized()) {
                     if (b.policy == "display") {
@@ -400,7 +412,7 @@ namespace ai::openai::codex::frontend {
             rearm();
         } else {
             status_.reason.clear();
-            Json output{{"namespace", source_.server}, {"name", source_.operation}, {"output", observation.content}};
+            Json output{{"namespace", source_->server}, {"name", source_->operation}, {"output", observation.content}};
             if (b.policy == "context") {
                 output["type"] = "function_call_output";
                 request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}},

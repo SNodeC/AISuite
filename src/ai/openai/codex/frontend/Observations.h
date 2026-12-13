@@ -5,6 +5,7 @@
 #include "ai/agent/Observation.h"
 
 #include <core/timer/Timer.h>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 
@@ -45,6 +46,7 @@ namespace ai::openai::codex::frontend {
     private:
         friend class CodexBridge;
         explicit Observations(CodexBridge& sdk);
+        void bind(agent::ObservationBinding binding, std::shared_ptr<McpSource> source);
         void invalidate(std::string reason, bool disabled = false);
         void refuse(std::string reason);
         void changed(const agent::Observation* observation = nullptr);
@@ -70,8 +72,8 @@ namespace ai::openai::codex::frontend {
 
         CodexBridge& sdk_;
         agent::ObservationStatus status_;
-        McpSource source_;
-        agent::ObservationReceiver receiver_;
+        std::shared_ptr<McpSource> source_;
+        std::shared_ptr<agent::ObservationReceiver> receiver_;
         std::uint64_t epoch_ = 0;
         std::uint64_t generation_ = 0;
         enum class Pending { None, Request, Creation };

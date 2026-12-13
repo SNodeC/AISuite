@@ -52,6 +52,17 @@ int main() {
                     std::get<a::ToolActivity>(events[2]).kind == a::ToolKind::Command &&
                     std::get<a::TurnFinished>(events[3]).status == a::TurnStatus::Completed,
                 "agent events normalized without provider wire details or a second state store");
+    std::vector<int> received;
+    neutral.onEvent([&, n = 0](const auto&) mutable {
+        received.push_back(++n);
+        if (n == 2) {
+            neutral.onEvent({});
+        }
+    });
+    for (const auto* id : {"one", "two", "three"}) {
+        notify("turn/started", {{"threadId", "thread"}, {"turn", {{"id", id}}}});
+    }
+    test.expect(received == std::vector<int>{1, 2}, "agent receiver retains its own state until removed");
     neutral.startTurn("thread", "read file", {});
     test.expect(sent.back()["payload"]["method"] == "turn/start", "neutral turn uses existing request router");
     bool disconnected = false;

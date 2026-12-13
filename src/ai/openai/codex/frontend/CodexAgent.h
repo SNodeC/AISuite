@@ -4,6 +4,7 @@
 #include "ai/agent/Agent.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
 
+#include <memory>
 #include <string>
 namespace ai::openai::codex::frontend {
     class CodexAgent final : public ai::agent::Agent {
@@ -20,7 +21,7 @@ namespace ai::openai::codex::frontend {
     private:
         void emit(const ai::agent::Event& event);
         CodexBridge bridge_;
-        Receiver receiver_;
+        std::shared_ptr<Receiver> receiver_;
     };
 } // namespace ai::openai::codex::frontend
 #endif

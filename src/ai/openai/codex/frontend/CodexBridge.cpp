@@ -25,12 +25,12 @@ namespace ai::openai::codex::frontend {
     }
 
     CodexBridge::CodexBridge(Sender sender)
-        : observations_(*this)
-        , sender_(std::move(sender)) {
+        : observations_(*this) {
+        setSender(std::move(sender));
     }
 
     void CodexBridge::setSender(Sender sender) {
-        sender_ = std::move(sender);
+        sender_ = sender ? std::make_shared<Sender>(std::move(sender)) : nullptr;
     }
 
     bool CodexBridge::receive(const nlohmann::json& bridgeMessage) {
@@ -46,7 +46,7 @@ namespace ai::openai::codex::frontend {
             observations_.authority();
             if (const auto handler = bridgeEventHandler_) {
                 try {
-                    handler(bridgeMessage);
+                    (*handler)(bridgeMessage);
                 } catch (...) {
                     std::clog << "codex-bridge-client: bridge event callback failed\n";
                 }
@@ -60,7 +60,7 @@ namespace ai::openai::codex::frontend {
             }
             if (const auto raw = rawHandler_; raw && (type == Kind::Request || !observationMessage(*payload))) {
                 try {
-                    raw(protocol::AppServerDirection::FromAppServer, *payload);
+                    (*raw)(protocol::AppServerDirection::FromAppServer, *payload);
                 } catch (...) {
                     std::clog << "codex-bridge-client: raw inbound callback failed\n";
                 }
@@ -76,7 +76,7 @@ namespace ai::openai::codex::frontend {
                 if (handler != handlers.end()) {
                     try {
                         const auto dispatch = handler->second;
-                        dispatch(*payload);
+                        (*dispatch)(*payload);
                     } catch (...) {
                         std::clog << "codex-bridge-client: server event callback failed\n";
                         if (id) {
@@ -111,11 +111,11 @@ namespace ai::openai::codex::frontend {
     }
 
     void CodexBridge::onRawJson(RawHandler handler) {
-        rawHandler_ = std::move(handler);
+        rawHandler_ = handler ? std::make_shared<RawHandler>(std::move(handler)) : nullptr;
     }
 
     void CodexBridge::onBridgeEvent(BridgeEventHandler handler) {
-        bridgeEventHandler_ = std::move(handler);
+        bridgeEventHandler_ = handler ? std::make_shared<BridgeEventHandler>(std::move(handler)) : nullptr;
     }
 
     void CodexBridge::transportDisconnected(std::string_view reason) {
@@ -244,14 +244,14 @@ namespace ai::openai::codex::frontend {
                 pending_.at(*protocol::jsonRpcIdKey(message)).conversation = params->at("threadId").get<std::string>();
             }
         }
-        const bool sent = connectionId_ && sender_ && sender_({{"kind", "appserver"}, {"payload", message}});
+        const bool sent = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});
         if (sent && !observation) {
             if (request) {
                 observations_.submitting(message);
             }
             if (const auto raw = rawHandler_) {
                 try {
-                    raw(protocol::AppServerDirection::ToAppServer, message);
+                    (*raw)(protocol::AppServerDirection::ToAppServer, message);
                 } catch (...) {
                     std::clog << "codex-bridge-client: raw outbound callback failed\n";
                 }
@@ -261,23 +261,8 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::sendBridgeCommand(nlohmann::json command) {
-        return connectionId_ && sender_ && sender_(command);
-    }
-
-    void CodexBridge::registerServerRequestHandler(std::string_view method, EventDispatcher handler) {
-        if (handler) {
-            serverRequestHandlers_[std::string(method)] = std::move(handler);
-        } else {
-            serverRequestHandlers_.erase(std::string(method));
-        }
-    }
-
-    void CodexBridge::registerServerNotificationHandler(std::string_view method, EventDispatcher handler) {
-        if (handler) {
-            serverNotificationHandlers_[std::string(method)] = std::move(handler);
-        } else {
-            serverNotificationHandlers_.erase(std::string(method));
-        }
+        const auto sender = sender_;
+        return connectionId_ && sender && (*sender)(command);
     }
 
     void CodexBridge::updateBridgeState(const nlohmann::json& message) {

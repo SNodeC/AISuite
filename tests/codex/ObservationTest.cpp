@@ -509,6 +509,57 @@ int main(int argc, char** argv) {
     events.disable();
     thread("idle");
 
+    std::vector<int> sequence;
+    events.onChange([&, n = 0](const auto& status, const auto*) mutable {
+        sequence.push_back(++n);
+        if (n == 2) {
+            events.onChange([&](const auto&, const auto*) {
+                sequence.push_back(3);
+                events.onChange({});
+            });
+            events.disable();
+            test.expect(status.state == "receiving" && events.status().state == "disabled",
+                        "a live invocation keeps its snapshot across replacement and nested notification");
+        }
+    });
+    armFixture();
+    test.expect(sequence == std::vector<int>{1, 2, 3}, "observation registration retains mutable state until replaced");
+    events.disable();
+    reply(sample("retired"));
+    test.expect(sequence.size() == 3, "unregistered receiver stays retired through late completion");
+    events.onChange({});
+
+    std::vector<int> checks;
+    fixture.prepare = [&, n = 0](bool, Source::Call, Source::Ready done) mutable {
+        checks.push_back(++n);
+        done({});
+    };
+    fixture.classify = [](const Json& result) noexcept {
+        return Source::Result{nullptr, result.contains("timeout")};
+    };
+    armFixture();
+    reply({{"structuredContent", {{"timeout", true}}}});
+    events.suspend();
+    events.resume();
+    reply({{"structuredContent", {{"timeout", true}}}});
+    thread("idle");
+    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+    test.expect(checks == std::vector<int>{1, 2, 3}, "source preparation retains its callable through timeout and resume");
+    events.disable();
+    reply({{"structuredContent", {{"timeout", true}}}});
+
+    fixture.prepare = [&](bool, Source::Call, Source::Ready done) {
+        events.enable(binding, source.reception());
+        done("obsolete preparation");
+    };
+    events.enable(binding, fixture);
+    thread("idle");
+    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+    test.expect(events.status().state == "checking" && requests.back().at("method") == "thread/read",
+                "a retired source cannot refuse a replacement during synchronous preparation");
+    events.disable();
+    thread("idle");
+
     binding.policy = "context";
     binding.maxAgeMs = 1000;
     events.enable(binding, source.reception());
