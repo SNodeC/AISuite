@@ -28,7 +28,6 @@
 #endif
 #include "utils/Config.h"
 
-#include <array>
 #include <cstddef>
 #include <exception>
 #include <iostream>
@@ -183,22 +182,30 @@ int main(int argc, char* argv[]) {
 #endif
 #endif
 
+        std::size_t enabledCount = 0;
         const auto selectClient = [&](auto& configuredClient, std::string transport) {
-            auto* const clientHandle = &configuredClient;
-            activeTransport = std::move(transport);
-            connectSelected = [&, clientHandle] {
-                selectedFlow = clientHandle->connect([&](const auto&, core::socket::State state) {
-                    if (state == core::socket::State::OK || state == core::socket::State::DISABLED) {
-                        return;
-                    }
-                    const std::string failure = "failed to connect using " + activeTransport + ": " + state.what();
-                    core::EventReceiver::atNextTick([&, flow = selectedFlow, failure] {
-                        if (eventLoopRunning && !shutdownRequested && flow && flow == selectedFlow && flow->isTerminated()) {
-                            presenter.error(failure);
+            if (!configuredClient.getConfig()->Instance::getDisabled()) {
+                ++enabledCount;
+                activeTransport = std::move(transport);
+                connectSelected = [&, clientHandle = &configuredClient] {
+                    selectedFlow = clientHandle->connect([&](const auto&, core::socket::State state) {
+                        if (state != core::socket::State::OK && state != core::socket::State::DISABLED) {
+                            const std::string failure = "failed to connect using " + activeTransport + ": " + state.what();
+                            core::EventReceiver::atNextTick([&, flow = selectedFlow, failure] {
+                                if (eventLoopRunning && !shutdownRequested && flow && flow == selectedFlow && flow->isTerminated()) {
+                                    presenter.error(failure);
+                                }
+                            });
                         }
                     });
-                });
-            };
+                    selectedFlow->setOnFlowTerminated([&](const auto* flow) {
+                        if (eventLoopRunning && !shutdownRequested && !reconnectPending && flow == selectedFlow.get() &&
+                            session.starting()) {
+                            session.startupFailure("bridge transport terminated during startup");
+                        }
+                    });
+                };
+            }
         };
 
         continueReconnect = [&] {
@@ -265,74 +272,31 @@ int main(int argc, char* argv[]) {
 
         eventLoopRunning = true;
         core::EventReceiver::atNextTick([&] {
-            const std::array disabled{
-                unixClient.getConfig()->Instance::getDisabled(),
-                ipv4Client.getConfig()->Instance::getDisabled(),
-                ipv6Client.getConfig()->Instance::getDisabled(),
+            selectClient(unixClient, "Unix JSONL");
+            selectClient(ipv4Client, "IPv4 JSONL");
+            selectClient(ipv6Client, "IPv6 JSONL");
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
-                tlsIpv4Client.getConfig()->Instance::getDisabled(),
-                tlsIpv6Client.getConfig()->Instance::getDisabled(),
+            selectClient(tlsIpv4Client, "IPv4 TLS JSONL");
+            selectClient(tlsIpv6Client, "IPv6 TLS JSONL");
 #endif
 #if defined(AISUITE_CODEX_FRONTEND_RFCOMM)
-                rfcommClient.getConfig()->Instance::getDisabled(),
-                rfcommTlsClient.getConfig()->Instance::getDisabled(),
+            selectClient(rfcommClient, "RFCOMM JSONL");
+            selectClient(rfcommTlsClient, "RFCOMM TLS JSONL");
 #endif
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
-                webSocketIpv4Client.getConfig()->Instance::getDisabled(),
-                webSocketIpv6Client.getConfig()->Instance::getDisabled(),
+            selectClient(webSocketIpv4Client, "WebSocket IPv4");
+            selectClient(webSocketIpv6Client, "WebSocket IPv6");
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
-                wssIpv4Client.getConfig()->Instance::getDisabled(),
-                wssIpv6Client.getConfig()->Instance::getDisabled(),
+            selectClient(wssIpv4Client, "WSS IPv4");
+            selectClient(wssIpv6Client, "WSS IPv6");
 #endif
 #endif
-            };
-            std::size_t enabledCount = 0;
-            for (const bool isDisabled : disabled) {
-                enabledCount += isDisabled ? 0U : 1U;
-            }
             if (enabledCount != 1) {
-                presenter.error("exactly one outgoing bridge transport must be enabled; found " +
-                                std::to_string(enabledCount));
+                session.startupFailure("exactly one outgoing bridge transport must be enabled; found " + std::to_string(enabledCount));
                 requestQuit();
-                return;
+            } else {
+                connectSelected();
             }
-
-            if (!unixClient.getConfig()->Instance::getDisabled()) {
-                selectClient(unixClient, "Unix JSONL");
-            } else if (!ipv4Client.getConfig()->Instance::getDisabled()) {
-                selectClient(ipv4Client, "IPv4 JSONL");
-            } else if (!ipv6Client.getConfig()->Instance::getDisabled()) {
-                selectClient(ipv6Client, "IPv6 JSONL");
-            }
-#if defined(AISUITE_CODEX_FRONTEND_TLS)
-            else if (!tlsIpv4Client.getConfig()->Instance::getDisabled()) {
-                selectClient(tlsIpv4Client, "IPv4 TLS JSONL");
-            } else if (!tlsIpv6Client.getConfig()->Instance::getDisabled()) {
-                selectClient(tlsIpv6Client, "IPv6 TLS JSONL");
-            }
-#endif
-#if defined(AISUITE_CODEX_FRONTEND_RFCOMM)
-            else if (!rfcommClient.getConfig()->Instance::getDisabled()) {
-                selectClient(rfcommClient, "RFCOMM JSONL");
-            } else if (!rfcommTlsClient.getConfig()->Instance::getDisabled()) {
-                selectClient(rfcommTlsClient, "RFCOMM TLS JSONL");
-            }
-#endif
-#if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
-            else if (!webSocketIpv4Client.getConfig()->Instance::getDisabled()) {
-                selectClient(webSocketIpv4Client, "WebSocket IPv4");
-            } else if (!webSocketIpv6Client.getConfig()->Instance::getDisabled()) {
-                selectClient(webSocketIpv6Client, "WebSocket IPv6");
-            }
-#if defined(AISUITE_CODEX_FRONTEND_TLS)
-            else if (!wssIpv4Client.getConfig()->Instance::getDisabled()) {
-                selectClient(wssIpv4Client, "WSS IPv4");
-            } else if (!wssIpv6Client.getConfig()->Instance::getDisabled()) {
-                selectClient(wssIpv6Client, "WSS IPv6");
-            }
-#endif
-#endif
-            connectSelected();
         });
 
         result = core::SNodeC::start();

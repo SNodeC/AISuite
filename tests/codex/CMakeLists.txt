@@ -1,4 +1,11 @@
 if(TARGET codex-bridge-client)
+    find_package(Python3 REQUIRED)
+    add_test(
+        NAME CodexControllerTest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/controller.py
+                $<TARGET_FILE:codex-bridge-client>
+    )
+    set_tests_properties(CodexControllerTest PROPERTIES TIMEOUT 45)
     add_test(
         NAME CodexClientRuntimePathTest
         COMMAND

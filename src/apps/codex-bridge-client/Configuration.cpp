@@ -4,8 +4,13 @@
 
 #include "apps/codex-bridge-client/Configuration.h"
 
+#include "ai/openai/codex/protocol/RuntimePaths.h"
+#include "utils/Config.h"
 #include "utils/SubCommand.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace apps::codex_bridge_client {
@@ -16,6 +21,10 @@ namespace apps::codex_bridge_client {
             addFlag("--events", "Start authorized observation handling and remain running at EOF", "", CLI::Validator{}), true);
         thread_ =
             setConfigurable(addOption("--event-thread", "Authorized conversation ID or new", "ID", std::string{}, CLI::Validator{}), true);
+        workspace_ = setConfigurable(
+            addOption(
+                "--event-workspace", "Separate absolute working directory for a new conversation", "PATH", std::string{}, CLI::Validator{}),
+            true);
         server_ = setConfigurable(addOption("--event-server", "Registered MCP server", "NAME", std::string{}, CLI::Validator{}), true);
         topic_ = setConfigurable(addOption("--event-topic", "Authorized exact MQTT topic", "TOPIC", std::string{}, CLI::Validator{}), true);
         policy_ = setConfigurable(addOption("--event-policy",
@@ -48,7 +57,8 @@ namespace apps::codex_bridge_client {
                                     true);
         retained_ = setConfigurable(addFlag("--event-retained", "Accept retained snapshots", "", CLI::Validator{}), true);
         readyDescriptor_ = setConfigurable(
-            addOption("--event-ready-fd", "Notify supervisor once reception starts", "FD", 0, CLI::NonNegativeNumber), false);
+            addOption("--event-ready-fd", "Notify supervisor when receiving or deliberately disarmed", "FD", 0, CLI::NonNegativeNumber),
+            false);
         jsonOutput_ = setConfigurable(addFlag("--json", "Emit one compact JSON object per stdout line", "", CLI::Validator{}), true);
         maximumFrameBytes_ = setConfigurable(addOption("--bridge-maximum-frame-bytes",
                                                        "Maximum encoded bridge envelope size",
@@ -75,11 +85,39 @@ namespace apps::codex_bridge_client {
     }
 
     ai::agent::ObservationBinding Configuration::binding() const {
-        return {.conversation = thread_->as<std::string>(),
+        namespace fs = std::filesystem;
+        const auto thread = thread_->as<std::string>();
+        fs::path workspace;
+        if (thread == "new") {
+            std::error_code error;
+            const fs::path requested(workspace_->as<std::string>());
+            if (requested.is_absolute() && fs::is_directory(requested, error)) {
+                workspace = fs::canonical(requested, error);
+                const auto separate = [&](const fs::path& directory) {
+                    const auto path = fs::weakly_canonical(directory, error);
+                    const auto match = std::ranges::mismatch(workspace, path);
+                    return !error && match.in1 != workspace.end() && match.in2 != path.end();
+                };
+                const auto home = std::getenv("HOME");
+                const auto configured = std::getenv("CODEX_HOME");
+                const fs::path codex = configured && *configured ? fs::path(configured) : fs::path(home ? home : "") / ".codex";
+                const auto config = utils::Config::configRoot.getOption("--config-file");
+                if (!separate(ai::openai::codex::protocol::runtimeDirectory()) || !separate(codex)) {
+                    workspace.clear();
+                }
+                for (const auto& file : config->results()) {
+                    if (fs::is_regular_file(file, error) && !separate(fs::absolute(file).parent_path())) {
+                        workspace.clear();
+                    }
+                }
+            }
+        }
+        return {.conversation = thread,
                 .policy = policy_->as<std::string>(),
                 .maxBytes = maxBytes_->as<int>(),
                 .maxAgeMs = maxAgeMs_->as<int>(),
-                .intervalMs = intervalMs_->as<int>()};
+                .intervalMs = intervalMs_->as<int>(),
+                .workspace = workspace.string()};
     }
 
     ai::openai::codex::frontend::MqttSource Configuration::source() const {

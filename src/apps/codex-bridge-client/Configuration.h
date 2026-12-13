@@ -37,6 +37,7 @@ namespace apps::codex_bridge_client {
     private:
         CLI::Option* events_ = nullptr;
         CLI::Option* thread_ = nullptr;
+        CLI::Option* workspace_ = nullptr;
         CLI::Option* server_ = nullptr;
         CLI::Option* topic_ = nullptr;
         CLI::Option* policy_ = nullptr;

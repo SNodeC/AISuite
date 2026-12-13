@@ -29,6 +29,8 @@ namespace apps::codex_bridge_client {
 
         ~ClientSession();
         bool failed() const;
+        bool starting() const;
+        void startupFailure(std::string message);
         void execute(ParsedCommand command);
 
     private:
@@ -42,13 +44,13 @@ namespace apps::codex_bridge_client {
         void reportSdkError(std::string message);
         void startNew(NewCommand command);
         void startup(const nlohmann::json& message);
-        void startupFailure(std::string message);
+        void ready();
         nlohmann::json eventReport() const;
         void events(const std::string& action);
         const Configuration& configuration_;
-        bool starting_ = false;
+        enum class Startup { Enable, Disarmed, Done, Failed };
+        Startup startup_;
         bool claiming_ = false;
-        bool failed_ = false;
 
         ai::openai::codex::frontend::CodexBridge& sdk_;
         Presenter& presenter_;

@@ -29,7 +29,7 @@ namespace apps::codex_bridge_client {
                                  std::function<void()> reconnect,
                                  std::function<void()> quit)
         : configuration_(configuration)
-        , starting_(configuration.events())
+        , startup_(configuration.events() ? Startup::Enable : Startup::Done)
         , sdk_(sdk)
         , presenter_(presenter)
         , reconnect_(std::move(reconnect))
@@ -45,11 +45,11 @@ namespace apps::codex_bridge_client {
         });
         sdk_.onBridgeEvent([this](const nlohmann::json& message) {
             presenter_.bridgeEvent(message);
-            if (starting_) {
+            if (starting()) {
                 startup(message);
             }
         });
-        if (starting_) {
+        if (starting()) {
             presenter_.setWatchEnabled(false);
         }
         sdk_.observations().onChange([this](const auto& status, const auto* observation) {
@@ -62,15 +62,12 @@ namespace apps::codex_bridge_client {
                 }
             }
             presenter_.bridgeEvent(report);
-            if (starting_ && status.state == "receiving") {
-                const int fd = configuration_.readyDescriptor();
-                if (fd != 0 && (fd < 3 || ::write(fd, "ready\n", 6) != 6)) {
-                    startupFailure("cannot notify supervisor");
-                } else {
-                    starting_ = false;
+            if (startup_ == Startup::Enable) {
+                if (status.state == "receiving") {
+                    ready();
+                } else if (status.state == "suspended") {
+                    startupFailure(status.reason);
                 }
-            } else if (starting_ && status.state == "suspended") {
-                startupFailure(status.reason);
             }
         });
     }
@@ -82,19 +79,40 @@ namespace apps::codex_bridge_client {
     }
 
     void ClientSession::startupFailure(std::string message) {
-        starting_ = false;
-        failed_ = true;
         presenter_.error(message);
-        quit_();
+        if (starting()) {
+            startup_ = Startup::Failed;
+            quit_();
+        }
+    }
+
+    void ClientSession::ready() {
+        const int fd = configuration_.readyDescriptor();
+        if (fd != 0 && (fd < 3 || ::write(fd, "ready\n", 6) != 6)) {
+            startupFailure("cannot notify supervisor");
+        } else {
+            startup_ = Startup::Done;
+        }
+    }
+
+    bool ClientSession::starting() const {
+        return startup_ == Startup::Enable || startup_ == Startup::Disarmed;
     }
 
     bool ClientSession::failed() const {
-        return failed_;
+        return startup_ == Startup::Failed;
     }
 
     void ClientSession::startup(const nlohmann::json& message) {
-        if (sdk_.providerReady() && sdk_.isController() && sdk_.observations().status().state == "disabled") {
-            events("enable");
+        if (message.value("kind", "") == "bridge.connection") {
+            claiming_ = false;
+        }
+        if (sdk_.providerReady() && sdk_.isController()) {
+            if (startup_ != Startup::Enable) {
+                ready();
+            } else if (!sdk_.observations().status().active()) {
+                events("enable");
+            }
         } else if (!sdk_.isController() && (sdk_.controllerConnectionId() || message.value("code", "") == "controller-claim-rejected")) {
             startupFailure("another frontend owns controller authority");
         } else if (!claiming_ && !sdk_.isController() && message.value("kind", "") == "bridge.controller") {
@@ -133,15 +151,22 @@ namespace apps::codex_bridge_client {
                 {"inserted", status.inserted},
                 {"started", status.started},
                 {"completed", status.completed},
+                {"failed", status.failed},
                 {"interrupted", status.interrupted}};
     }
 
     void ClientSession::events(const std::string& action) {
         auto& observations = sdk_.observations();
-        if (action == "enable") {
+        const auto& status = observations.status();
+        const bool start = action == "enable" || (action == "resume" && status.state == "suspended" && status.binding.conversation.empty());
+        const bool available = sdk_.isController() && sdk_.providerReady();
+        if (starting() && action != "status" && action != "resume") {
+            startup_ = start ? Startup::Enable : Startup::Disarmed;
+        }
+        if (start && (available || startup_ == Startup::Done)) {
             auto binding = configuration_.binding();
-            if (binding.conversation == "new" && !observations.status().binding.conversation.empty()) {
-                binding.conversation = observations.status().binding.conversation;
+            if (binding.conversation == "new" && !status.binding.conversation.empty()) {
+                binding.conversation = status.binding.conversation;
             }
             observations.enable(std::move(binding), configuration_.source().reception());
         } else if (action == "disable") {
@@ -149,9 +174,16 @@ namespace apps::codex_bridge_client {
         } else if (action == "suspend") {
             observations.suspend();
         } else if (action == "resume") {
-            observations.resume();
+            if (startup_ == Startup::Disarmed && status.state == "suspended") {
+                startup_ = Startup::Enable;
+            } else {
+                observations.resume();
+            }
         } else {
             presenter_.bridgeEvent(eventReport());
+        }
+        if (available && startup_ == Startup::Disarmed) {
+            ready();
         }
     }
 

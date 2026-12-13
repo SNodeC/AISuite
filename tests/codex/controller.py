@@ -1,0 +1,283 @@
+"""Hold each unattended startup phase at the public Unix JSONL boundary."""
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Controller(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.runtime = self.root / "run"
+        self.runtime.mkdir(mode=0o700)
+        self.env = dict(PATH="/usr/bin:/bin", HOME=work.name, TMPDIR=work.name, XDG_RUNTIME_DIR=str(self.runtime),
+                        XDG_STATE_HOME=work.name, XDG_CONFIG_HOME=work.name)
+        self.cmd = [sys.argv[1], "--config-file", "/dev/null", "codex-client", "--json"]
+        self.events = ["--events", "--event-server", "mqtt", "--event-topic", "test/in", "--event-thread"]
+        self.transport = ["codex-bridge-client-unix", "socket", "--retry=false", "--reconnect=false"]
+
+    def test_exit(self):
+        for args, expected in (([], 0), (self.events + ["alpha"] + self.transport, 1),
+                               (self.events + ["alpha", "codex-bridge-client-unix", "--disabled=true"], 1)):
+            with self.subTest(args=args):
+                result = subprocess.run(self.cmd + args, env=self.env, cwd=self.root, timeout=5,
+                                        stdin=subprocess.DEVNULL, capture_output=True)
+                self.assertEqual(result.returncode, expected, result)
+
+    def send(self, **message):
+        self.peer.sendall(json.dumps(message).encode() + b"\n")
+
+    def read(self, method):
+        request = json.loads(self.stream.readline())["payload"]
+        self.assertEqual(request["method"], method)
+        self.request = request
+        return request["params"]
+
+    def reply(self, **result):
+        self.send(kind="appserver", payload={"id": self.request["id"], "result": result})
+
+    def command(self, value):
+        self.child.stdin.write(value + "\n")
+        self.child.stdin.flush()
+
+    def launch(self, thread, *extra):
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.settimeout(4)
+        listener.bind(str(self.runtime / "codex-bridge.sock"))
+        listener.listen(1)
+        self.ready, writer = os.pipe()
+        self.addCleanup(os.close, self.ready)
+        self.child = subprocess.Popen(self.cmd + self.events + [thread, "--event-ready-fd", str(writer), *extra],
+                                      env=self.env, cwd=self.root, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      pass_fds=(writer,))
+        os.close(writer)
+        self.addCleanup(self.close)
+        self.peer, _ = listener.accept()
+        self.addCleanup(self.peer.close)
+        self.peer.settimeout(3)
+        self.stream = self.peer.makefile("rb")
+        self.addCleanup(self.stream.close)
+        self.send(kind="bridge.connection", event="opened", connectionId="me", role="controller")
+        self.assertEqual(json.loads(self.child.stdout.readline())["kind"], "client.connection")
+        self.assertEqual(json.loads(self.child.stdout.readline())["kind"], "bridge.connection")
+
+    def close(self):
+        if self.child.poll() is None:
+            self.child.terminate()
+        self.child.communicate(timeout=4)
+
+    def provider(self):
+        self.send(kind="bridge.provider", state="ready", providerGeneration=1)
+
+    def resolve(self):
+        params = self.read("thread/read")
+        self.assertEqual(params, {"threadId": "alpha"})
+        self.reply(thread={"id": "alpha", "status": {"type": "idle"}})
+
+    def test_terminal_after_retry(self):
+        retry = ["codex-bridge-client-unix", "socket", "--retry=true", "--retry-on-fatal=true", "--retry-tries=1",
+                 "--retry-timeout=1", "--reconnect=false"]
+        result = subprocess.run(self.cmd + self.events + ["alpha"] + retry, env=self.env, cwd=self.root, timeout=6,
+                                stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"retries=1", result.stdout + result.stderr)
+
+    def test_early_disconnect(self):
+        self.launch("alpha")
+        self.peer.shutdown(socket.SHUT_RDWR)
+        self.assertEqual(self.child.wait(timeout=2), 1)
+
+    def test_early_quit(self):
+        self.launch("alpha")
+        self.command("quit")
+        self.assertEqual(self.child.wait(timeout=2), 0)
+
+    def test_terminal(self):
+        import time
+        self.launch("alpha", "--event-policy", "turn")
+        self.provider()
+        self.resolve()
+        self.read("mcpServerStatus/list")
+        self.reply(data=[{"name": "mqtt", "tools": {"mqtt_wait": {}}}])
+        self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_status")
+        self.reply(structuredContent={"connected": True, "waits": 0})
+        self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_subscriptions")
+        self.reply(structuredContent={"subscriptions": [{"filter": "test/in", "desired": True, "state": "active"}]})
+        self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_wait")
+        self.reply(structuredContent={"status": "message",
+                                     "message": dict(id=1, topic="test/in", encoding="utf8", payload="data", bytes=4,
+                                                     retained=False, dup=False, qos=0, receivedMs=time.time_ns() // 1000000)})
+        self.resolve()
+        self.assertEqual(self.read("turn/start")["input"], [])
+        self.reply(turn={"id": "event", "status": "inProgress"})
+        self.send(kind="appserver", payload={"method": "thread/status/changed",
+                                            "params": {"threadId": "alpha", "status": {"type": "systemError"}}})
+        for thread in ("other", "alpha", "alpha"):
+            self.send(kind="appserver", payload={"method": "turn/completed",
+                                                "params": {"threadId": thread, "turn": {"id": "event", "status": "failed"}}})
+        self.command("threads")
+        self.read("thread/list")
+        self.command("events status")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        reports = [json.loads(line) for line in output.splitlines() if '"client.observations"' in line]
+        self.assertEqual(reports[-1]["state"], "suspended")
+        self.assertEqual((reports[-1]["started"], reports[-1]["failed"], reports[-1]["interrupted"]), (1, 1, 0))
+
+    def test_workspace(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project))
+        self.provider()
+        self.assertEqual(self.read("thread/start"), {"cwd": str(project)})
+        self.reply(thread={"id": "created"})
+        self.assertEqual(self.read("mcpServerStatus/list")["threadId"], "created")
+        self.command("quit")
+        self.assertEqual(self.child.wait(timeout=3), 0)
+
+    def test_suspend_creation(self):
+        self.creation(False)
+
+    def test_resume_before_created(self):
+        self.creation(True)
+
+    def test_multiple_decisions_during_creation(self):
+        self.creation(True, repeat=True)
+
+    def creation(self, resume_early, repeat=False):
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project))
+        self.provider()
+        self.read("thread/start")
+        self.command("events suspend")
+        self.assertTrue(select.select([self.ready], [], [], 2)[0])
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        creating = self.request["id"]
+        if resume_early:
+            self.command("events resume")
+        if repeat:
+            self.command("events suspend")
+            self.command("events resume")
+        self.command("threads")
+        self.read("thread/list")
+        self.send(kind="appserver", payload={"id": creating, "result": {"thread": {"id": "alpha"}}})
+        if not resume_early:
+            self.command("threads")
+            self.read("thread/list")
+            self.command("events resume")
+        self.resolve()
+        self.assertEqual(self.read("mcpServerStatus/list")["threadId"], "alpha")
+
+    def test_config_workspace(self):
+        config = self.root / "profile" / "client.conf"
+        config.parent.mkdir()
+        config.touch()
+        self.cmd[2] = str(config)
+        link = self.root / "link"
+        link.symlink_to(config.parent)
+        self.invalid_workspace(link)
+
+    def test_runtime_workspace(self):
+        self.invalid_workspace(self.runtime)
+
+    def test_codex_workspace(self):
+        home = self.root / "codex"
+        home.mkdir()
+        self.env["CODEX_HOME"] = str(home)
+        self.invalid_workspace(home)
+
+    def test_default_codex_workspace(self):
+        home = self.root / ".codex"
+        home.mkdir()
+        self.invalid_workspace(home)
+
+    def test_missing_directory(self):
+        self.invalid_workspace(self.root / "absent")
+
+    def test_relative_workspace(self):
+        self.invalid_workspace(".")
+
+    def invalid_workspace(self, path):
+        self.launch("new", "--event-workspace", str(path))
+        self.provider()
+        self.assertEqual(self.stream.readline(), b"")
+        self.assertEqual(self.child.wait(timeout=3), 1)
+
+    def test_resume_workspace(self):
+        self.launch("alpha", "--event-workspace", str(self.root / "absent"))
+        self.provider()
+        self.read("thread/read")
+        self.reply(thread={"id": "alpha", "status": {"type": "notLoaded"}})
+        self.assertEqual(self.read("thread/resume"), {"threadId": "alpha"})
+
+    def test_missing_workspace(self):
+        self.launch("new")
+        self.provider()
+        self.assertEqual(self.stream.readline(), b"")
+        self.assertEqual(self.child.wait(timeout=3), 1)
+
+    def lifecycle(self, phase, action):
+        self.launch("alpha")
+        if phase != "provider":
+            self.provider()
+            if phase == "resolution":
+                self.read("thread/read")
+            else:
+                self.resolve()
+                self.read("mcpServerStatus/list")
+                self.reply(data=[{"name": "mqtt", "tools": {"mqtt_wait": {}}}])
+                self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_status")
+        if phase != "provider":
+            self.old = self.request["id"]
+        self.command("events " + action)
+        self.command('raw {"jsonrpc":"2.0","id":777,"method":"thread/list","params":{}}')
+        self.read("thread/list")
+        self.reply(data=[])
+        if phase == "provider":
+            self.provider()
+        self.assertTrue(select.select([self.ready], [], [], 2)[0], "no disarmed readiness")
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        self.command("events status")
+        self.command("threads")
+        self.read("thread/list")
+        self.reply(data=[])
+        self.command("events " + ("resume" if action == "suspend" else "enable"))
+        if phase != "provider":
+            self.send(kind="appserver", payload={"id": self.old, "result": {}})
+        self.resolve()
+        self.read("mcpServerStatus/list")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertEqual(self.child.returncode, 0)
+        self.assertIn('"state":"' + ("disabled" if action == "disable" else "suspended") + '"', output)
+
+    def test_disable_before_ready(self):
+        self.lifecycle("provider", "disable")
+
+    def test_suspend_before_ready(self):
+        self.lifecycle("provider", "suspend")
+
+    def test_disable_resolving(self):
+        self.lifecycle("resolution", "disable")
+
+    def test_suspend_resolving(self):
+        self.lifecycle("resolution", "suspend")
+
+    def test_disable_preparing(self):
+        self.lifecycle("source", "disable")
+
+    def test_suspend_preparing(self):
+        self.lifecycle("source", "suspend")
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[sys.argv[0], *sys.argv[2:]])
