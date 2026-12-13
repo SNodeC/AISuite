@@ -67,7 +67,7 @@ The controller supplies a separate [MCP reception contract](../../src/ai/openai/
 
 The concrete [frontend::MqttSource](../../src/ai/openai/codex/frontend/MqttSource.cpp) supplies the exact topic grant, finite `mqtt_wait`, interest checks, retained opt-in and publication validation. Its document preserves topic, original byte count, QoS, retained and DUP flags, encoding and UTF-8 or canonical base64 payload. IDs belong to one reception process. A repeated payload, MQTT packet ID or DUP bit cannot establish global uniqueness.
 
-The existing [Codex frontend](../../src/ai/openai/codex/frontend/Observations.h) owns one binding per SDK instance on the SNode.C loop. Use the already connected, controller-authorized `frontend::CodexBridge` (also available from `CodexAgent::backend()`). The ordinary facade and notification handlers remain installed. Register `onChange` before enabling. The receiver borrows the status and optional accepted observation only during the call. Remove the receiver before its captures expire. Use `status()` for structured facts. The CLI adds its own source settings when presenting this status.
+The existing [Codex frontend](../../src/ai/openai/codex/frontend/Observations.h) owns one binding per SDK instance on the SNode.C loop. Use the already connected, controller-authorized `frontend::CodexBridge` (also available from `CodexAgent::backend()`). The ordinary facade and notification handlers remain installed. Register `onChange` before enabling. The receiver borrows a status snapshot and the optional accepted observation only during the call. It may replace or unregister itself or change the binding synchronously. A later decision wins. The SDK contains presentation exceptions and retires connection, controller and provider state before reporting a disconnect. Remove the receiver before its captures expire. Use `status()` for structured facts. The CLI adds its own source settings when presenting this status.
 
 ```cpp
 #include <ai/openai/codex/frontend/CodexBridge.h>
@@ -90,7 +90,7 @@ observations.enable(binding, mqtt.reception());
 | `disable()` | Invalidate event authority. Existing inference and source subscriptions continue. Use a separate interrupt to cancel inference. |
 | `status()` | Distinguish disabled, checking, draining an earlier operation, receiving, processing, deferred, cooldown and suspended with a reason. |
 
-The SDK reads the exact thread ID and checks its status. It reuses a loaded idle or active conversation and resumes an unloaded one only by its ID. It refuses unavailable or mismatched targets. An explicit `new` authorizes one new thread on startup. A running client remembers the resulting ID for re-enabling. Save that ID in the deployment configuration before restarting the client if the same conversation is required. A fresh empty thread can be readable before it has a resumable rollout. A thread containing only external output can be loaded and readable while absent from `thread/list`.
+The SDK reads the exact thread ID and checks its status. It reuses a loaded idle or active conversation and resumes an unloaded one only by its ID. It refuses unavailable or mismatched targets. An explicit `new` authorizes one new thread on startup. Set `ObservationBinding::workspace` to an absolute, separate project directory for that creation. The SDK passes it as `thread/start.cwd`. Read and resume by ID never override the existing workspace. A running client remembers the resulting ID for re-enabling. Save that ID in the deployment configuration before restarting the client if the same conversation is required. A fresh empty thread can be readable before it has a resumable rollout. A thread containing only external output can be loaded and readable while absent from `thread/list`.
 
 On the loaded thread the SDK issues `mcpServerStatus/list`, then `mcpServer/tool/call` for `mqtt_status` and `mqtt_subscriptions`. It requests a missing exact interest using `mqtt_subscribe` at explicit authorization. MQTTMCP owns the broker session, acknowledgement, reconnect and inbox. Disarming never unsubscribes. An existing waiter, unavailable broker, withdrawn interest, failed call or invalid response suspends handling. Resolve the cause and explicitly resume. A normal wait timeout rechecks the source and rearms. Keep the MQTTMCP wait limit at least as large as the selected wait and set transport and tool deadlines higher.
 
@@ -100,29 +100,40 @@ On the loaded thread the SDK issues `mcpServerStatus/list`, then `mcpServer/tool
 | `context` | Submit a named `function_call_output` through `thread/inject_items`. A later model request can include the data. |
 | `turn` | Explicitly permit `turn/start` with empty input and a named `toolOutput` when idle. Observe the actual turn ID and terminal notifications. A turn can cost money. |
 
-For MQTTMCP the output namespace is the configured server name and the operation is `mqtt_wait`. Keep trusted processing instructions in the authorized application configuration or conversation. Qualify external outputs separately for each runtime and provider before enabling either conversation policy. Use `display` when support is unknown or absent. The local Codex Responses fixture verifies outgoing named outputs and synthetic completion. The [Responses profile](../codex/responses-profile.md#request-endpoint) and its adapter test verify Anthropic document translation separately. Neither proves authenticated inference. Claude Code Channels is a separate harness mechanism.
+For MQTTMCP the output namespace is the configured server name and the operation is `mqtt_wait`. Keep trusted processing instructions in the authorized application configuration or conversation. Qualify external outputs separately for each runtime and provider before enabling either conversation policy. Use `display` when support is unknown or absent. Claude Code Channels is a separate harness mechanism.
 
-Ordinary submissions and interrupts pass through the same SDK. Active or cancelling turns defer automatic submission until terminal reconciliation and a fresh thread read. Reception can continue during a turn until a single observation is held. No further consuming wait runs while held. The provider has no atomic idle-only start and can steer an existing turn. Keep a single writer, including outside this bridge. Choose display only if exclusive submission cannot be assured.
+#### Document integrity
+
+The limit applies to the complete compact UTF-8 JSON document, including source metadata, escaped characters and Base64 expansion. `display` accepts up to the configured size (maximum 65,536 bytes). For `context` and `turn` the Codex frontend also enforces an 8,192-byte ceiling. A larger document is already consumed at the source. It increments `dropped` before presentation, insertion or turn submission. The frontend keeps the original byte count and never trims or reconstructs a document.
+
+Codex 0.162.1 [processes tool outputs in history](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/context_manager/history.rs) using the effective model policy and [truncation allowance](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/utils/output-truncation/src/lib.rs). The [AISuite Anthropic profile](../../src/ai/openai/codex/model/ProviderProfile.cpp) requests 10,000 bytes. The review observed intact 12,000-byte samples and truncation markers at 12,001 bytes on the tested paths. A different model catalog, limit override or runtime can change that threshold. AISuite uses the smaller, independently verified admission limit.
+
+The MQTTSuite `tests/mqttmcp_controllers.py` fixture compares each complete document with the publication read back from MQTTMCP. It exercises Codex 0.162.1 with direct Responses (`gpt-5` fixture) and the [AISuite adapter](../codex/responses-profile.md#request-endpoint) through the native Anthropic Messages request. For each path two injected documents and three turn inputs at 8,192 bytes cover multibyte text, escaping and Base64. Three successive requests preserve the ordered history. Both policies reject 8,193 bytes. The endpoints supply synthetic replies. This qualifies request construction before context compaction. It cannot establish indefinite history retention or authenticated inference.
+
+Selecting a conversation policy declares that the operator has qualified that runtime, model, provider and configuration. Repeat the boundary comparison after any change affecting truncation or translation. Set a smaller `--event-max-bytes` for a smaller verified budget. Use `display` if integrity cannot be established.
+
+Ordinary raw and typed submissions and interrupts share the SDK pending requests. Each outstanding operation for this conversation blocks automatic submission, including across an older idle read or an unrelated terminal notification. Active or cancelling turns defer automatic submission until terminal reconciliation and a fresh thread read. Reception can continue during a turn until a single observation is held. No further consuming wait runs while held. The provider has no atomic idle-only start and can steer an existing turn. Keep a single writer, including outside this bridge. Choose display only if exclusive submission cannot be assured.
 
 ### Limits and trust
 
 | `codex-client` option | Default | Range or constraint |
 | --- | --- | --- |
 | `--event-thread` | unset | Exact ID or explicit `new` |
+| `--event-workspace` | unset | Required existing absolute directory for `new`. Ignored for an exact ID. |
 | `--event-server` | unset | Registered MCP server |
 | `--event-topic` | unset | One exact topic, 1–256 bytes, no MQTT wildcards |
 | `--event-policy` | `display` | `display`, `context` or `turn` |
 | `--event-wait-ms` | 5000 | 250–10000 |
 | `--event-interval-ms` | 1000 | 100–3600000 between disposition or rejection and rearming |
-| `--event-max-bytes` | 8192 | 256–65536 for the complete serialized observation |
+| `--event-max-bytes` | 8192 | 256–65536 for display. Context and turn use the smaller of this value and 8192. |
 | `--event-max-age-ms` | 60000 | 1000–86400000 including deferral. Keep source and controller clocks synchronized. |
 | `--event-retained` | off | Explicit opt-in for retained startup data |
 
 One finite consuming wait is the maximum. While disarmed the MQTTMCP inbox can still accumulate eligible publications up to its own limits. Stale, future-dated, oversize and disallowed retained messages are rejected. Use different input and response topics and narrow independent publication grants. Never give other tools, controllers or model loops competing consuming access to the same inbox. The source check gives a snapshot. It cannot reserve the inbox. A publisher cannot select a thread, alter permissions or authorize commands. Normal approvals still apply. The unattended client reports unsupported server requests and the SDK returns an error. It grants no approvals.
 
-Disable, suspension, controller release or transfer, provider replacement, thread closure and shutdown invalidate in-flight authority. The SDK reserves `observation:` request IDs and excludes them from both raw directions before dispatch, including late replies after callback removal. The callback checks its grant generation and the current controller, connection and provider. A new explicit grant waits for earlier correlated work to drain. The app-server cannot reliably recall an admitted consuming request. A revoked result can be lost permanently. Never replay a publication, insertion or turn with uncertain outcome. Keep all bridge peers trusted. Successfully inserted history can be read through ordinary conversation operations.
+Disable, suspension, controller release or transfer, provider replacement, thread closure and shutdown invalidate in-flight authority. Only the observation implementation allocates `observation:` request IDs. The SDK rejects ordinary requests in this range and reuse of outstanding IDs. It suppresses observation requests and replies in raw diagnostics, including late replies after callback removal. Server requests and responses keep their independent direction. The callback checks its grant generation and the current controller, connection and provider. A new explicit grant waits for earlier correlated work to drain. The app-server cannot reliably recall an admitted consuming request. A revoked result can be lost permanently. Never replay a publication, insertion or turn with uncertain outcome. Keep all bridge peers trusted. Successfully inserted history can be read through ordinary conversation operations.
 
-`client.observations` reports the binding, controller, provider readiness, reason and cumulative local counters. `accepted` counts admission, `dropped` includes discarded held data, `stale` counts consuming replies the SDK discarded after revocation, `uncertain` covers unresolved operations on transport loss and `refused` counts operational refusal. `timeouts`, `deferred`, `inserted`, `started`, `completed` and `interrupted` distinguish local waits, accepted operations and observed terminal events. Counters do not prove downstream processing. Only display mode emits the authorized publication in CLI output. Protect output files. Ordinary diagnostic commands can expose conversation data.
+`client.observations` reports the binding, controller, provider readiness, reason and cumulative local counters. `accepted` counts admission, `dropped` includes discarded held data, `stale` counts consuming replies the SDK discarded after revocation, `uncertain` includes unresolved consumption, submission or turn outcomes and `refused` counts operational refusals. `timeouts`, `deferred`, `inserted` and `started` distinguish wait expiry, held observations and confirmed submissions. The last event turn stays correlated by conversation and turn ID even after disarming or a thread error. Its terminal notification counts once under `completed`, `failed` or `interrupted`. An unknown status, loss of the connection or provider generation, or replacement of an unresolved turn counts as uncertain. Accounting grants no authority to receive or act. Counters do not prove downstream processing. Only display mode emits the authorized publication in CLI output. Protect output files. Ordinary diagnostic commands can expose conversation data.
 
 ### Unattended example
 
@@ -132,7 +143,8 @@ Use Linux with Bash 5.1 or later, `flock`, coreutils, `grep`, `curl`, OpenSSL fo
 set +x
 umask 077
 profile="$PWD/mqtt-demo"
-mkdir -m 700 "$profile" "$profile/run" "$profile/codex"
+workspace="$PWD/observation-project"
+mkdir -m 700 "$profile" "$profile/run" "$profile/codex" "$workspace"
 openssl rand -hex 32 > "$profile/token"
 export MCP_BEARER_TOKEN="$(cat "$profile/token")"
 cat > "$profile/codex/config.toml" <<'TOML'
@@ -157,11 +169,13 @@ save_config mqttmcp mqttmcp.conf in-mqtt remote --host 127.0.0.1 --port 18883 \
 save_config codex-bridge bridge.conf codex --codex-home "$profile/codex" \
     --app-server-executable "$(command -v codex)" --bridge-first-frontend-controller=false
 save_config codex-bridge-client client.conf codex-client --json --events \
-    --event-server mqtt --event-topic demo/in --event-thread new \
+    --event-server mqtt --event-topic demo/in --event-thread new --event-workspace "$workspace" \
     --event-policy display --event-wait-ms 2000 --event-interval-ms 1000
 codex-mqtt-run "$profile" http://127.0.0.1:3337/mcp &
 supervisor=$!
 ```
+
+Keep the service profile, its private `run` directory and Codex home outside the conversation workspace. The client resolves symlinks and rejects creation paths equal to, inside or containing the configuration directory, runtime directory or client-visible `CODEX_HOME` (default `$HOME/.codex`). If the bridge selects another home on its own host, the operator must also keep that directory separate. The workspace must exist on the runtime host. This selects a working directory without granting any new filesystem or tool permissions.
 
 Wait for `controller ready` on stderr and the `receiving` report on stdout. Inspect the returned conversation ID. Publish from an independent MQTT client.
 
@@ -182,9 +196,11 @@ Use these commands individually and inspect the resulting state. `--events` star
 
 `codex-mqtt-run PROFILE URL|external|stdio [external]` locks the private run directory. The URL must match the configured authenticated HTTP or HTTPS `/mcp` endpoint. It checks for an occupied listener, starts one MQTTMCP and waits for HTTP 401. Use `external` instead of the URL for an existing service or `stdio` when Codex launches MQTTMCP. Both skip standalone startup. The optional final `external` leaves the bridge to its owner and uses the frontend transport in `client.conf`. Otherwise the launcher starts the configured bridge on `PROFILE/run/codex-bridge.sock`. Use the matching client socket. The bridge owns or connects to its app-server. The launcher has no protocol logic.
 
-The client signals readiness on the supervisor's private descriptor after admitting its first wait locally. This follows authenticated discovery and subscription checks. It does not guarantee a particular remote wait has arrived. Initial startup failure unwinds owned processes. A failed controller restart leaves owned services available. Service loss ends the deployment. Run the launcher in the foreground for a service supervisor such as systemd with a private environment, a short absolute profile path and a shutdown timeout sufficient for sequential child termination. Avoid restarting uncertain application actions automatically.
+The client normally signals readiness on the private descriptor after discovery, source checks and local admission of the first wait. Check `events status` for the effective state. An explicit `events disable` or `events suspend` overrides startup even before provider readiness or during conversation resolution or source preparation. In that case readiness means the controller has authority and a ready provider while reception remains disarmed. Use `events enable` after disabling or `events resume` after suspension. A pending creation may still return its exact ID. Disarming never cancels a running inference turn.
 
-1. With the controller running, send `events disable` and then `release` using the FIFO. Check the bridge role. Send `quit` or use `kill -USR1 "$supervisor"` to stop only this client. Write to the FIFO only with a running reader.
+Terminal unattended startup failures, including denied control, invalid binding or exhausted transport retries, return a nonzero client exit status. Transport retry settings remain effective. Explicit quit and ordinary interactive EOF remain normal exits. Initial startup failure unwinds owned processes. A failed controller restart leaves owned services available. Service loss ends the deployment. Run the launcher in the foreground for a service supervisor such as systemd with a private environment, a short absolute profile path and a shutdown timeout sufficient for sequential child termination. Avoid restarting uncertain application actions automatically.
+
+1. With the controller running, send `events disable` and then `release` using the FIFO. Check the bridge role. Send `quit` or use `kill -USR1 "$supervisor"` to stop only this client. The stop signal applies during initial readiness and restart as well as steady operation. The launcher keeps the client stopped until an explicit restart. Write to the FIFO only with a running reader.
 2. Keep the services running. Use an external bridge profile in `codex-manager` pointing to the existing Unix socket. CodexUI may observe or use **Claim control** for ordinary conversation work after release. It inherits no event authority. Tool-output-only threads can be missing from the browser even when the runtime can read them. CodexUI has no added lookup by ID. Do not invent a user message to force discovery.
 3. Release control in CodexUI or close its connection. Let the old consuming request drain. While the client is stopped replace `event-thread="new"` in `client.conf` with the exact quoted ID. Choose `event-policy="context"` or `event-policy="turn"` only if authorized and qualified. Use `kill -USR2 "$supervisor"` and wait for confirmation. A refused restart leaves the other controller in place.
 
