@@ -297,6 +297,59 @@ class Controller(unittest.TestCase):
         link.symlink_to(config.parent)
         self.invalid_workspace(link)
 
+    def linked_config(self):
+        profile = self.root / "profile"
+        private = self.root / "private"
+        profile.mkdir()
+        private.mkdir()
+        real = private / "client.conf"
+        real.touch()
+        alias = profile / "client.conf"
+        alias.symlink_to(real)
+        self.cmd[2] = str(alias)
+        return profile, private
+
+    def test_workspace_config_file_target(self):
+        _, private = self.linked_config()
+        self.invalid_workspace(private)
+
+    def test_workspace_config_file_target_child(self):
+        _, private = self.linked_config()
+        child = private / "subdir"
+        child.mkdir()
+        self.invalid_workspace(child)
+
+    def test_workspace_config_file_link_parent(self):
+        profile, _ = self.linked_config()
+        self.invalid_workspace(profile)
+
+    def test_workspace_config_file_separate(self):
+        self.linked_config()
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project))
+        self.provider()
+        self.assertEqual(self.read("thread/start"), {"cwd": str(project)})
+
+    def test_workspace_config_file_target_parent(self):
+        profile, private = self.linked_config()
+        nested = private / "nested"
+        nested.mkdir()
+        (private / "client.conf").rename(nested / "client.conf")
+        (private / "client.conf").symlink_to(nested / "client.conf")
+        self.assertTrue((profile / "client.conf").is_file())
+        self.invalid_workspace(private)
+
+    def test_configuration_target_gone_before_creation(self):
+        _, private = self.linked_config()
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project))
+        (private / "client.conf").rename(private / "retired.conf")
+        self.provider()
+        self.assertEqual(self.stream.readline(), b"")
+        self.assertEqual(self.child.wait(timeout=3), 1)
+
     def test_runtime_workspace(self):
         self.invalid_workspace(self.runtime)
 

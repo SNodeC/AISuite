@@ -106,7 +106,10 @@ namespace apps::codex_bridge_client {
                     workspace.clear();
                 }
                 for (const auto& file : config->results()) {
-                    if (fs::is_regular_file(file, error) && !separate(fs::absolute(file).parent_path())) {
+                    const auto path = fs::absolute(file, error);
+                    const auto target = error ? fs::path{} : fs::canonical(path, error);
+                    const bool regular = !error && fs::is_regular_file(target, error);
+                    if (error || (regular && (!separate(path.parent_path()) || !separate(target.parent_path())))) {
                         workspace.clear();
                     }
                 }
