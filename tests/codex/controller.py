@@ -293,6 +293,74 @@ class Controller(unittest.TestCase):
     def test_interrupt_existing_raw(self):
         self.interrupt_existing('raw {"jsonrpc":"2.0","id":900,"method":"turn/interrupt","params":{"threadId":"alpha","turnId":"T"}}')
 
+    def completed_before_binding(self, action, raw, late):
+        self.launch("alpha", "--event-policy", "turn", "--event-interval-ms", "60000", "--event-max-age-ms", "1000")
+        self.command("events " + action)
+        self.barrier()
+        self.provider()
+        self.assertTrue(select.select([self.ready], [], [], 2)[0])
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        self.command("turn alpha test")
+        self.read("turn/start")
+        turn = {"id": "T", "status": "inProgress", "items": []}
+        self.reply(turn=turn)
+        self.notify("turn/started", turn=turn)
+        self.notify("turn/completed", turn={**turn, "status": "completed"})
+        self.sync_peer()
+        params = {"threadId": "alpha", "turnId": "T"}
+        self.command("raw " + json.dumps({"jsonrpc": "2.0", "id": 928, "method": "turn/interrupt", "params": params})
+                     if raw else "interrupt alpha T")
+        self.assertEqual(self.read("turn/interrupt"), params)
+        interrupt = self.request["id"]
+        if not late:
+            self.reply()
+            self.sync_peer()
+        self.command("events resume" if action == "suspend" else "events enable")
+        self.resolve()
+        wait = self.prepare_source()
+        if late:
+            self.send(kind="appserver", payload={"id": interrupt, "result": {}})
+        self.notify("thread/status/changed", status={"type": "idle"})
+        self.deliver(wait, 42)
+        self.expect_eligible_turn(42)
+
+    def expect_eligible_turn(self, sample_id):
+        self.sync_peer()
+        # A barrier arriving first exposes an obsolete hold without waiting for expiry.
+        self.command('raw {"jsonrpc":"2.0","id":903,"method":"thread/list","params":{}}')
+        self.assertEqual(self.read("thread/read"), {"threadId": "alpha"})
+        eligibility = self.request["id"]
+        self.read("thread/list")
+        self.reply(data=[])
+        self.send(kind="appserver", payload={"id": eligibility, "result": {"thread": {"id": "alpha", "status": {"type": "idle"}}}})
+        params = self.read("turn/start")
+        self.assertEqual(params["threadId"], "alpha")
+        self.assertEqual(json.loads(params["toolOutput"]["output"])["id"], sample_id)
+
+    def test_prebind_suspend_typed_early(self):
+        self.completed_before_binding("suspend", False, False)
+
+    def test_prebind_suspend_typed_late(self):
+        self.completed_before_binding("suspend", False, True)
+
+    def test_prebind_suspend_raw_early(self):
+        self.completed_before_binding("suspend", True, False)
+
+    def test_prebind_suspend_raw_late(self):
+        self.completed_before_binding("suspend", True, True)
+
+    def test_prebind_disable_typed_early(self):
+        self.completed_before_binding("disable", False, False)
+
+    def test_prebind_disable_typed_late(self):
+        self.completed_before_binding("disable", False, True)
+
+    def test_prebind_disable_raw_early(self):
+        self.completed_before_binding("disable", True, False)
+
+    def test_prebind_disable_raw_late(self):
+        self.completed_before_binding("disable", True, True)
+
     def test_ordinary_interrupt_before_suspend(self):
         self.rearm_interruption("interrupt alpha T", "suspend", "resume", False)
 
@@ -391,15 +459,7 @@ class Controller(unittest.TestCase):
         wait = self.prepare_source()
         self.send(kind="appserver", payload={"id": request, "result": result})
         self.deliver(wait, 2)
-        self.sync_peer()
-        # Hold the eligibility response until the peer has drained both requests.
-        self.command('raw {"jsonrpc":"2.0","id":903,"method":"thread/list","params":{}}')
-        self.assertEqual(self.read("thread/read"), {"threadId": "alpha"})
-        eligibility = self.request["id"]
-        self.read("thread/list")
-        self.reply(data=[])
-        self.send(kind="appserver", payload={"id": eligibility, "result": {"thread": {"id": "alpha", "status": {"type": "idle"}}}})
-        self.assertEqual(json.loads(self.read("turn/start")["toolOutput"]["output"])["id"], 2)
+        self.expect_eligible_turn(2)
 
     def test_interrupted_event_survives_resume(self):
         self.launch("alpha", "--event-policy", "turn", "--event-interval-ms", "60000")

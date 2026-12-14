@@ -1674,6 +1674,70 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The controller can operate on alpha while observations are bound to beta.
+    for (bool raw : {false, true}) {
+        for (const std::string order : {"settled", "unseen", "handoff", "pending", "refused", "live", "closed", "archived", "provider"}) {
+            const auto scenario = order + (raw ? " raw" : " typed") + " outside the selected conversation";
+            events.enable(second, fixture);
+            discoverOn("beta");
+            const auto wait = requests.back().at("id");
+            if (order != "unseen") {
+                acknowledge(ordinaryStart(), "interrupted");
+            }
+            if (order != "handoff" && order != "pending") {
+                terminal("interrupted", "completed");
+            }
+            activity("idle");
+            otherThread("interrupted");
+            otherThread("different");
+            if (order == "closed" || order == "archived") {
+                notification("thread/" + order, {});
+            } else if (order == "provider") {
+                sdk.receive(protocol::providerEvent("ready", sdk.providerGeneration() + 1, 25));
+            } else if (order == "live") {
+                acknowledge(ordinaryStart(), "interrupted");
+            }
+            sdk.setSender([&](const Json& envelope) {
+                if (order == "handoff") {
+                    terminal("interrupted", "interrupted");
+                }
+                return order != "refused" && send(envelope);
+            });
+            Json id = interrupt.at("id");
+            if (raw) {
+                test.expect(sdk.sendRawJson(interrupt) == (order != "refused"), scenario + " admission");
+            } else {
+                id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), {});
+            }
+            sdk.setSender(send);
+            if (order == "pending") {
+                terminal("interrupted", "completed");
+                terminal("later", "completed");
+            }
+            events.enable(binding, fixture);
+            respond(wait, sample("withdrawn"));
+            discoverOn("alpha");
+            if (order != "refused") {
+                respond(id, Json::object());
+            }
+            count = requests.size();
+            activity("idle");
+            reply(sample("after replacement"));
+            if (order == "live" || order == "closed" || order == "archived" || order == "provider") {
+                test.expect(requests.size() == count && events.status().reason == "cancelling", scenario + " protects new work");
+                terminal("interrupted", "interrupted");
+            }
+            test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read",
+                        scenario + " needs no duplicate terminal");
+            if (requests.size() > count) {
+                submitOn("alpha", "after-replacement");
+                terminal("after-replacement", "completed");
+            }
+            events.disable();
+            notification("thread/closed", {});
+        }
+    }
+
     // Closing a conversation retires coordination, not completion of its already admitted requests.
     for (const std::string close : {"thread/closed", "thread/archived"}) {
         for (const std::string operation : {"start", "raw interrupt", "typed interrupt"}) {

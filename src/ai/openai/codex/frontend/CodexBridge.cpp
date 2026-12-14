@@ -70,7 +70,7 @@ namespace ai::openai::codex::frontend {
                 if (auto request = pending_.extract(*id)) {
                     const auto& pending = request.mapped();
                     if (!pending.retired && !pending.interrupt.empty() && !payload->contains("error")) {
-                        observations_.turns_[{pending.conversation, pending.interrupt}] = true;
+                        observations_.turns_[pending.conversation].live[pending.interrupt] = true;
                     }
                     if (!pending.conversation.empty()) {
                         observations_.submitted(
@@ -255,10 +255,12 @@ namespace ai::openai::codex::frontend {
                         pending.terminals = std::make_shared<Observations::Terminals>();
                     }
                     pending.terminals->capacity = std::max(pending.terminals->capacity, capacity);
-                } else if (const auto id = params->find("turnId"); id != params->end() && id->is_string() &&
-                                                                   (observations_.lastTerminal_ != Observations::Turn{thread, *id} ||
-                                                                    observations_.turns_.contains({thread, *id}))) {
-                    pending.interrupt = *id;
+                } else if (const auto id = params->find("turnId"); id != params->end() && id->is_string()) {
+                    const auto it = observations_.turns_.find(pending.conversation);
+                    const auto& target = id->get_ref<const std::string&>();
+                    if (it == observations_.turns_.end() || it->second.lastTerminal != target || it->second.live.contains(target)) {
+                        pending.interrupt = target;
+                    }
                 }
             }
         }

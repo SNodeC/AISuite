@@ -86,9 +86,12 @@ namespace ai::openai::codex::frontend {
         Pending pending_ = Pending::None;
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
-        Turn lastTerminal_; // Last completion on the selected thread, even while reception is suspended
+        struct ThreadTurns {
+            std::map<std::string, bool> live; // True while cancellation is pending
+            std::string lastTerminal;
+        };
         std::optional<Turn> eventTurn_;
-        std::map<Turn, bool> turns_; // Live turns and their interruption state
+        std::map<std::string, ThreadTurns> turns_; // Retired on closure, archival or provider loss
         std::optional<agent::Observation> held_;
         core::timer::Timer timer_;
     };
