@@ -32,7 +32,8 @@ namespace ai::openai::codex::frontend {
         // Use Call and Ready only inline or inside a callback issued through Call.
         std::function<void(bool, Call, Ready)> prepare;
         Classify classify = nullptr;
-        std::function<std::string(const Json&, agent::Observation&)> decode;
+        // Decode metadata only. The server identity and admitted serialization belong to Observations.
+        std::function<std::string(const Json&, std::string& id, std::int64_t& receivedMs)> decode;
     };
 
     class Observations {

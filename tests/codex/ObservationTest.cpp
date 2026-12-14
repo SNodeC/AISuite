@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 int main(int argc, char** argv) {
@@ -17,6 +18,7 @@ int main(int argc, char** argv) {
     tests::codex::TestHarness test;
     std::vector<Json> requests;
     std::string presented;
+    Observation displayed{};
     bool writable = true;
     const auto send = [&](const Json& envelope) {
         if (writable && envelope.at("kind") == "appserver") {
@@ -31,6 +33,7 @@ int main(int argc, char** argv) {
     auto& events = sdk.observations();
     events.onChange([&](const auto&, const auto* observation) {
         if (observation) {
+            displayed = *observation;
             presented += observation->content;
         }
     });
@@ -241,9 +244,12 @@ int main(int argc, char** argv) {
     fixture.classify = [](const Json& result) noexcept {
         return Source::Result{result.contains("sample") ? &result.at("sample") : nullptr};
     };
-    fixture.decode = [](const Json& sample, Observation& observation) {
-        observation.id = sample.at("key");
-        observation.receivedMs = sample.at("time");
+    static_assert(!std::is_invocable_v<decltype(Source::decode), const Json&, Observation&>);
+    std::size_t decoded = 0;
+    fixture.decode = [&decoded](const Json& sample, std::string& id, std::int64_t& receivedMs) {
+        ++decoded;
+        id = sample.at("key");
+        receivedMs = sample.at("time");
         return std::string{};
     };
     const auto sample = [&](const std::string& key) {
@@ -262,6 +268,10 @@ int main(int argc, char** argv) {
     armFixture();
     const auto received = sample("visible");
     reply(received);
+    const auto& selected = received.at("structuredContent").at("sample");
+    test.expect(displayed.source == "fixture" && displayed.id == "visible" && displayed.receivedMs == selected.at("time") &&
+                    displayed.content == selected.dump(),
+                "metadata decoding preserves the selected source and complete document through presentation");
     thread("idle");
     const auto& item = requests.back().at("params").at("items").at(0);
     test.expect(item.at("namespace") == "fixture" && item.at("name") == "next" &&
@@ -293,10 +303,14 @@ int main(int argc, char** argv) {
             document["text"] = std::string(size - document.dump().size(), 'x');
             const auto admitted = events.status().accepted;
             const auto before = requests.size();
+            const auto calls = decoded;
             reply(packet);
             if (policy == "display" || size <= 8192) {
                 test.expect(events.status().accepted == admitted + 1, "complete document admitted at applicable boundary");
+                test.expect(decoded == calls + 1 && displayed.source == "fixture" && displayed.content == document.dump(),
+                            "one metadata decode leaves every admitted byte intact");
             } else {
+                test.expect(decoded == calls, "oversize documents never reach the metadata decoder");
                 test.expect(events.status().accepted == admitted && requests.size() == before &&
                                 events.status().reason == "Codex document limit",
                             "unqualified document never reaches presentation, reconciliation or submission");

@@ -79,15 +79,15 @@ namespace ai::openai::codex::frontend {
                 }
                 return outcome;
             };
-            source.decode = [topic = topic, retained = retained](const Json& message, agent::Observation& observation) {
+            source.decode = [topic = topic, retained = retained](const Json& message, std::string& id, std::int64_t& receivedMs) {
                 std::string rejection;
                 if (!validMessage(message, topic)) {
                     rejection = "invalid observation or topic";
                 } else if (!retained && message.at("retained") == true) {
                     rejection = "retained";
                 } else {
-                    observation.id = message.at("id").dump();
-                    observation.receivedMs = message.at("receivedMs");
+                    id = message.at("id").dump();
+                    receivedMs = message.at("receivedMs");
                 }
                 return rejection;
             };

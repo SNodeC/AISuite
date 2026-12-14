@@ -330,7 +330,7 @@ namespace ai::openai::codex::frontend {
             } else if (b.policy != "display" && observation.content.size() > MaxDocumentBytes) {
                 rejection = "Codex document limit";
             } else {
-                rejection = source->decode(*outcome.document, observation);
+                rejection = source->decode(*outcome.document, observation.id, observation.receivedMs);
                 const auto now = nowMs();
                 if (rejection.empty() && (observation.receivedMs > now || observation.receivedMs < now - b.maxAgeMs)) {
                     rejection = "outside observation lifetime";
