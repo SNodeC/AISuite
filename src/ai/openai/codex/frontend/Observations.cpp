@@ -68,10 +68,12 @@ namespace ai::openai::codex::frontend {
                 ++status_.dropped;
                 held_.reset();
             }
-            turns_.clear();
             lastTerminal_.clear();
+            // A sender may retire this grant inline, before handing off an unseen target.
             for (auto& [key, request] : sdk_.pending_) {
-                request.interrupt.clear();
+                if (!request.interrupt.empty() && !request.handedOff && !turns_.contains({request.conversation, request.interrupt})) {
+                    request.interrupt.clear();
+                }
             }
             activityRevision_ = 0;
             threadActive_ = false;
@@ -382,12 +384,18 @@ namespace ai::openai::codex::frontend {
 
     void Observations::disposition(bool freshRead) {
         if (authorized() && held_ && pending_ == Pending::None) {
-            bool busy = threadActive_ || !turns_.empty() || (!eventTurn_.empty() && eventConversation_ == status_.binding.conversation);
-            bool cancelling = std::ranges::any_of(turns_, [](const auto& turn) {
-                return turn.second;
-            });
+            const auto& binding = status_.binding;
+            const bool awaitingOutcome = eventTurn_ && (binding.policy == "turn" || eventTurn_->first == binding.conversation);
+            bool busy = threadActive_ || awaitingOutcome;
+            bool cancelling = false;
+            for (const auto& [turn, interrupted] : turns_) {
+                if (turn.first == binding.conversation) {
+                    busy = true;
+                    cancelling = cancelling || interrupted;
+                }
+            }
             for (const auto& [key, request] : sdk_.pending_) {
-                if (request.conversation == status_.binding.conversation) {
+                if (request.conversation == binding.conversation) {
                     busy = true;
                     cancelling = cancelling || !request.interrupt.empty();
                 }
@@ -405,7 +413,7 @@ namespace ai::openai::codex::frontend {
             } else if (freshRead) {
                 submit();
             } else {
-                request<ThreadRead>({{"threadId", status_.binding.conversation}}, [this, revision = activityRevision_](const Json& result) {
+                request<ThreadRead>({{"threadId", binding.conversation}}, [this, revision = activityRevision_](const Json& result) {
                     const auto& thread = result.at("thread");
                     const auto& type = thread.at("status").at("type");
                     const bool fresh = revision == activityRevision_;
@@ -447,9 +455,10 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::disconnected() {
-        const bool unresolved = !eventTurn_.empty();
+        turns_.clear();
+        const bool unresolved = eventTurn_.has_value();
         if (unresolved) {
-            eventTurn_.clear();
+            eventTurn_.reset();
             ++status_.uncertain;
         }
         if (status_.active()) {
@@ -467,37 +476,28 @@ namespace ai::openai::codex::frontend {
             }
         } else if (early) {
             const auto name = TurnStart::Response(message).turn().id().value_or("");
-            if (name.empty()) {
+            const auto outcome = early->outcomes.find(name);
+            if (event && !name.empty()) {
+                ++status_.started;
+            }
+            if (outcome != early->outcomes.end()) {
+                if (event) {
+                    finished(outcome->second);
+                }
+                if (current) {
+                    disposition();
+                }
+            } else if (name.empty() || early->overflow) {
                 if (event) {
                     ++status_.uncertain;
                 }
                 if (current) {
-                    invalidate("turn identity unavailable");
+                    invalidate(name.empty() ? "turn identity unavailable" : "turn ordering uncertain");
                 }
             } else {
-                const auto found = early->outcomes.find(name);
-                const bool resolved = found != early->outcomes.end();
+                turns_.try_emplace(Turn{conversation, name}, false);
                 if (event) {
-                    ++status_.started;
-                    if (resolved) {
-                        finished(found->second);
-                    } else if (early->overflow) {
-                        ++status_.uncertain;
-                    } else {
-                        if (!eventTurn_.empty()) {
-                            ++status_.uncertain;
-                        }
-                        eventTurn_ = name;
-                        eventConversation_ = conversation;
-                    }
-                }
-                if (current && resolved) {
-                    turns_.erase(name);
-                    disposition();
-                } else if (current && early->overflow) {
-                    invalidate("turn ordering uncertain");
-                } else if (current) {
-                    turns_.try_emplace(name, false);
+                    eventTurn_.emplace(conversation, name);
                 }
             }
         } else if (current) {
@@ -519,21 +519,27 @@ namespace ai::openai::codex::frontend {
 
     void Observations::lifecycle(const Json& message) {
         const auto params = message.find("params");
-        if (params != message.end() && params->is_object()) {
+        if (params != message.end() && params->contains("threadId") && params->at("threadId").is_string()) {
             const auto& method = message.at("method");
-            const auto thread = params->value("threadId", Json());
+            const auto& thread = params->at("threadId").get_ref<const std::string&>();
             const auto turn = params->find("turn");
             const auto field = [&](const char* key) {
                 return turn != params->end() && turn->contains(key) && turn->at(key).is_string() ? turn->at(key).get<std::string>() : "";
             };
             const auto id = field("id");
             const bool terminal = method == "turn/completed" && !id.empty();
-            const bool outcome = terminal && thread == eventConversation_ && !eventTurn_.empty() && id == eventTurn_;
-            if (terminal) {
+            const bool outcome = terminal && eventTurn_ == Turn{thread, id};
+            const bool closed = method == "thread/closed" || method == "thread/archived";
+            if (closed) {
+                std::erase_if(turns_, [&](const auto& entry) {
+                    return entry.first.first == thread;
+                });
+            } else if (terminal) {
+                turns_.erase({thread, id});
                 const auto status = field("status");
                 if (outcome) {
                     finished(status);
-                    eventTurn_.clear();
+                    eventTurn_.reset();
                 }
                 Terminals* early = nullptr;
                 for (auto& [key, request] : sdk_.pending_) {
@@ -552,11 +558,11 @@ namespace ai::openai::codex::frontend {
                 }
             }
             if (authorized() && thread == status_.binding.conversation) {
-                if (method == "thread/closed" || method == "thread/archived") {
+                if (closed) {
                     invalidate("conversation unavailable");
                 } else if (method == "turn/started" && !id.empty()) {
                     ++activityRevision_;
-                    turns_.try_emplace(id, false);
+                    turns_.try_emplace(Turn{thread, id}, false);
                 } else if (method == "thread/status/changed") {
                     const auto status = params->find("status");
                     const auto type = status != params->end() && status->is_object() ? status->value("type", Json()) : Json();
@@ -571,12 +577,12 @@ namespace ai::openai::codex::frontend {
                     }
                 } else if (terminal && id != lastTerminal_) {
                     lastTerminal_ = id;
-                    if (turns_.erase(id) || turns_.empty()) {
-                        ++activityRevision_;
-                        threadActive_ = false;
-                        disposition();
-                    }
+                    ++activityRevision_;
+                    threadActive_ = false;
+                    disposition();
                 }
+            } else if (outcome) {
+                disposition();
             }
             if (outcome) {
                 changed();

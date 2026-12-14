@@ -177,8 +177,9 @@ namespace ai::openai::codex::frontend {
         struct Pending {
             PendingHandler handler;
             std::string conversation;
-            std::string interrupt; // Target until acknowledgement, terminal notification or grant retirement
+            std::string interrupt; // Target until acknowledgement or matching terminal notification
             std::shared_ptr<Observations::Terminals> terminals;
+            bool handedOff = false;
             void complete(const nlohmann::json& message) const noexcept;
         };
 

@@ -9,6 +9,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <utility>
 
 namespace ai::openai::codex::frontend {
     class CodexBridge;
@@ -54,6 +55,7 @@ namespace ai::openai::codex::frontend {
         void authority();
         void disconnected();
         void lifecycle(const nlohmann::json& message);
+        using Turn = std::pair<std::string, std::string>; // Conversation and turn within the current provider
         struct Terminals {
             std::map<std::string, std::string> outcomes;
             std::size_t capacity = 0;
@@ -84,9 +86,8 @@ namespace ai::openai::codex::frontend {
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
         std::string lastTerminal_; // Most recent completion in this grant, including just before interrupt admission
-        std::string eventTurn_;
-        std::string eventConversation_;
-        std::map<std::string, bool> turns_; // Live turn ID to interruption in progress
+        std::optional<Turn> eventTurn_;
+        std::map<Turn, bool> turns_; // Live turns and their interruption state
         std::optional<agent::Observation> held_;
         core::timer::Timer timer_;
     };

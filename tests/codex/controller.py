@@ -293,6 +293,48 @@ class Controller(unittest.TestCase):
     def test_interrupt_existing_raw(self):
         self.interrupt_existing('raw {"jsonrpc":"2.0","id":900,"method":"turn/interrupt","params":{"threadId":"alpha","turnId":"T"}}')
 
+    def test_ordinary_interrupt_before_suspend(self):
+        self.rearm_interruption("interrupt alpha T", "suspend", "resume", False)
+
+    def test_ordinary_interrupt_after_reenable(self):
+        raw = 'raw {"jsonrpc":"2.0","id":902,"method":"turn/interrupt","params":{"threadId":"alpha","turnId":"T"}}'
+        self.rearm_interruption(raw, "disable", "enable", True)
+
+    def rearm_interruption(self, command, stop, start, late):
+        self.launch("alpha", "--event-policy", "turn")
+        self.provider()
+        self.resolve()
+        retired = self.prepare_source()
+        self.command("turn alpha test")
+        self.read("turn/start")
+        turn = {"id": "T", "status": "inProgress", "items": []}
+        self.reply(turn=turn)
+        self.notify("turn/started", turn=turn)
+        self.sync_peer()
+        self.command(command)
+        self.assertEqual(self.read("turn/interrupt"), {"threadId": "alpha", "turnId": "T"})
+        interrupt = self.request["id"]
+        if not late:
+            self.reply()
+            self.sync_peer()
+        self.command("events " + stop)
+        self.barrier()
+        self.deliver(retired)
+        self.sync_peer()
+        self.barrier()
+        self.command("events " + start)
+        self.resolve()
+        wait = self.prepare_source()
+        if late:
+            self.send(kind="appserver", payload={"id": interrupt, "result": {}})
+        self.deliver(wait, 2)
+        self.notify("thread/status/changed", status={"type": "idle"})
+        self.sync_peer()
+        self.barrier()
+        self.notify("turn/completed", turn={**turn, "status": "interrupted"})
+        self.resolve()
+        self.assertEqual(json.loads(self.read("turn/start")["toolOutput"]["output"])["id"], 2)
+
     def test_interrupted_event_survives_resume(self):
         self.launch("alpha", "--event-policy", "turn", "--event-interval-ms", "60000")
         self.provider()

@@ -1284,6 +1284,312 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Ending a grant does not complete runtime work. Drive the sender and the receiver independently.
+    const auto resolveOn = [&](const std::string& conversation) {
+        const auto& request = requests.back();
+        test.expect(request.at("method") == "thread/read" && request.at("params").at("threadId") == conversation,
+                    "read the explicitly selected conversation " + conversation);
+        reply({{"thread", {{"id", conversation}, {"status", {{"type", "idle"}}}}}});
+    };
+    const auto discoverOn = [&](const std::string& conversation) {
+        resolveOn(conversation);
+        reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+        test.expect(requests.back().at("method") == "mcpServer/tool/call" && requests.back().at("params").at("tool") == "next",
+                    "explicit grant permits reception on " + conversation);
+    };
+    const auto submitOn = [&](const std::string& conversation, const std::string& turn) {
+        resolveOn(conversation);
+        test.expect(requests.back().at("method") == "turn/start" && requests.back().at("params").at("threadId") == conversation,
+                    "submit to " + conversation + " after the eligibility response");
+        acknowledge(requests.back().at("id"), turn);
+    };
+    for (bool raw : {false, true}) {
+        for (bool late : {false, true}) {
+            const auto scenario = std::string(raw ? "raw " : "typed ") + (late ? "late" : "early") + " interrupt acknowledgement";
+            armFixture();
+            const auto wait = requests.back().at("id");
+            acknowledge(ordinaryStart(), "interrupted");
+            started("interrupted");
+            Json id = interrupt.at("id");
+            if (raw) {
+                test.expect(sdk.sendRawJson(interrupt), scenario + " admitted");
+            } else {
+                id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), {});
+            }
+            if (!late) {
+                respond(id, Json::object());
+            }
+            events.suspend();
+            events.resume();
+            respond(wait, sample("withdrawn"));
+            discoverOn("alpha");
+            if (late) {
+                respond(id, Json::object());
+            }
+            count = requests.size();
+            reply(sample("after resume"));
+            activity("idle");
+            const bool premature = requests.size() > count;
+            if (premature) {
+                resolveOn("alpha");
+                submitOn("alpha", "automatic");
+            }
+            test.expect(!premature && events.status().reason == "cancelling", scenario + " holds through idle until T terminates");
+            terminal("interrupted", "interrupted");
+            if (!premature) {
+                submitOn("alpha", "automatic");
+            }
+            terminal("automatic", "completed");
+            events.disable();
+        }
+    }
+
+    // Keep only runtime facts across explicit changes of authority or binding.
+    for (const std::string transition : {"disable", "replace", "handoff", "controller", "unseen", "refused", "overlap", "settled"}) {
+        for (bool raw : {false, true}) {
+            const auto scenario = transition + (raw ? " raw" : " typed");
+            armFixture();
+            const auto wait = requests.back().at("id");
+            if (transition != "unseen") {
+                started("interrupted");
+            }
+            if (transition == "overlap") {
+                started("also-live");
+            }
+            if (transition == "handoff") {
+                sdk.setSender([&](const Json& envelope) {
+                    const bool sent = send(envelope);
+                    events.enable(binding, fixture);
+                    return sent;
+                });
+            }
+            writable = transition != "refused";
+            Json id = interrupt.at("id");
+            if (raw) {
+                test.expect(sdk.sendRawJson(interrupt) == writable, scenario + " consistent handoff result");
+            } else {
+                id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), {});
+            }
+            writable = true;
+            sdk.setSender(send);
+            if (transition == "replace") {
+                events.enable(binding, fixture);
+            } else if (transition != "handoff") {
+                if (transition == "disable") {
+                    events.disable();
+                } else if (transition == "controller") {
+                    test.expect(sdk.releaseController(), "release without terminating ordinary work");
+                    sdk.receive(protocol::controllerEvent("other", 16));
+                    sdk.receive(protocol::controllerEvent("me", 17));
+                } else {
+                    events.suspend();
+                }
+                count = requests.size();
+                if (transition == "settled") {
+                    terminal("interrupted", "interrupted");
+                }
+                test.expect(!events.status().active() && requests.size() == count, scenario + " never restores permission implicitly");
+                events.enable(binding, fixture);
+            }
+            respond(wait, sample("retired"));
+            discoverOn("alpha");
+            count = requests.size();
+            reply(sample("armed"));
+            if (transition != "refused") {
+                test.expect(requests.size() == count, scenario + " still awaits the interrupt result");
+                respond(id, Json::object());
+            }
+            if (transition != "settled") {
+                activity("idle");
+                otherThread("interrupted");
+                test.expect(requests.size() == count && events.status().reason == (transition == "refused" ? "active turn" : "cancelling"),
+                            scenario + " preserves the live target across rearming");
+                terminal("interrupted", "interrupted");
+                if (transition == "overlap") {
+                    test.expect(requests.size() == count, "independent turn outlives interruption");
+                    terminal("also-live", "completed");
+                }
+            }
+            submitOn("alpha", "after-interrupt");
+            terminal("after-interrupt", "completed");
+            events.disable();
+        }
+    }
+
+    auto second = binding;
+    second.conversation = "beta";
+    armFixture();
+    const auto oldReception = requests.back().at("id");
+    started("interrupted");
+    test.expect(sdk.sendRawJson(interrupt), "interrupt admitted before switching conversations");
+    events.enable(second, fixture);
+    respond(interrupt.at("id"), Json::object());
+    respond(oldReception, sample("discard"));
+    discoverOn("beta");
+    reply(sample("unrelated B"));
+    submitOn("beta", "interrupted");
+    otherThread("interrupted");
+    events.enable(binding, fixture);
+    discoverOn("alpha");
+    count = requests.size();
+    reply(sample("return to A"));
+    test.expect(requests.size() == count && events.status().reason == "cancelling", "same ID on B cannot retire cancellation on A");
+    terminal("interrupted", "interrupted");
+    submitOn("alpha", "return");
+    terminal("return", "completed");
+    events.disable();
+
+    for (bool late : {false, true}) {
+        for (const std::string outcome : {"completed", "failed", "interrupted"}) {
+            const auto scenario = outcome + (late ? " with outstanding acknowledgement" : " with prior acknowledgement");
+            const auto prior = events.status();
+            armFixture();
+            reply(sample("A/T"));
+            resolveOn("alpha");
+            const auto submission = requests.back().at("id");
+            if (!late) {
+                acknowledge(submission, "T");
+            }
+            events.enable(second, fixture);
+            if (late) {
+                acknowledge(submission, "T");
+            }
+            discoverOn("beta");
+            count = requests.size();
+            reply(sample("B/U"));
+            const bool premature = requests.size() > count;
+            if (premature) {
+                submitOn("beta", "U");
+            }
+            test.expect(!premature && events.status().state == "deferred", scenario + " defers B/U");
+            test.expect(events.status().uncertain == prior.uncertain, scenario + " does not charge uncertainty for replacement");
+            terminal("T", outcome);
+            if (!premature) {
+                submitOn("beta", "U");
+            }
+            terminal("T", outcome);
+            otherThread("U");
+            const auto& status = events.status();
+            test.expect(status.started == prior.started + 2 && status.completed == prior.completed + 1 + (outcome == "completed") &&
+                            status.failed == prior.failed + (outcome == "failed") &&
+                            status.interrupted == prior.interrupted + (outcome == "interrupted") && status.uncertain == prior.uncertain,
+                        scenario + " preserves both actual outcomes");
+            events.disable();
+        }
+    }
+
+    for (const std::string policy : {"display", "context", "turn"}) {
+        const auto prior = events.status();
+        armFixture();
+        reply(sample("T"));
+        submitOn("alpha", "T");
+        second.policy = policy;
+        events.enable(second, fixture);
+        discoverOn("beta");
+        count = requests.size();
+        reply(sample("independent"));
+        if (policy == "display") {
+            test.expect(requests.size() == count && events.status().state == "cooldown" && events.status().accepted == prior.accepted + 2,
+                        "display remains available while a different conversation is running");
+        } else if (policy == "context") {
+            resolveOn("beta");
+            test.expect(requests.back().at("method") == "thread/inject_items" && requests.back().at("params").at("threadId") == "beta",
+                        "eligible context on B requires no new turn identity");
+            reply(Json::object());
+        } else {
+            otherThread("T");
+            terminal("different", "failed");
+            test.expect(requests.size() == count && events.status().state == "deferred", "foreign outcomes cannot free A's event slot");
+            events.suspend();
+            events.resume();
+            discoverOn("beta");
+            count = requests.size();
+            reply(sample("B after resume"));
+            test.expect(requests.size() == count, "suspension cannot release A's outcome");
+        }
+        events.disable();
+        count = requests.size();
+        terminal("T", "failed");
+        test.expect(requests.size() == count && events.status().failed == prior.failed + 1 &&
+                        events.status().uncertain == prior.uncertain && !events.status().active(),
+                    policy + " preserves A's outcome without resubmitting discarded work");
+    }
+
+    const auto returning = events.status();
+    armFixture();
+    reply(sample("first A"));
+    submitOn("alpha", "A-live");
+    events.enable(second, fixture);
+    discoverOn("beta");
+    reply(sample("discard B"));
+    events.enable(binding, fixture);
+    discoverOn("alpha");
+    count = requests.size();
+    reply(sample("second A"));
+    activity("idle");
+    test.expect(requests.size() == count && events.status().dropped == returning.dropped + 1,
+                "returning to A discards only B's held observation");
+    terminal("A-live", "interrupted");
+    submitOn("alpha", "next-A");
+    terminal("next-A", "completed");
+    test.expect(events.status().interrupted == returning.interrupted + 1 && events.status().completed == returning.completed + 1 &&
+                    events.status().uncertain == returning.uncertain,
+                "returning to A preserves ownership of both outcomes");
+    events.disable();
+
+    for (bool disconnect : {false, true}) {
+        for (bool late : {false, true}) {
+            armFixture();
+            started("interrupted");
+            test.expect(sdk.sendRawJson(interrupt), "ordinary interrupt before provider loss");
+            if (!late) {
+                respond(interrupt.at("id"), Json::object());
+            }
+            events.suspend();
+            if (disconnect) {
+                sdk.transportDisconnected("test");
+                sdk.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 18));
+            }
+            sdk.receive(protocol::providerEvent("ready", sdk.providerGeneration() + 1, 19));
+            if (late) {
+                respond(interrupt.at("id"), Json::object());
+            }
+            test.expect(!events.status().active(), "provider replacement never restores the old grant");
+            armFixture();
+            reply(sample("new provider"));
+            submitOn("alpha", "new-lifetime");
+            terminal("new-lifetime", "completed");
+            events.disable();
+        }
+    }
+
+    for (bool disconnect : {false, true}) {
+        const auto prior = events.status();
+        armFixture();
+        reply(sample("T"));
+        submitOn("alpha", "T");
+        events.enable(second, fixture);
+        discoverOn("beta");
+        reply(sample("deferred"));
+        test.expect(events.status().state == "deferred", "one outstanding event before losing the provider");
+        events.suspend();
+        if (disconnect) {
+            sdk.transportDisconnected("provider unavailable");
+            sdk.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 21));
+        }
+        sdk.receive(protocol::providerEvent("ready", disconnect ? 1 : 9, 22));
+        count = requests.size();
+        terminal("T", "completed");
+        test.expect(events.status().uncertain == prior.uncertain + 1 && events.status().completed == prior.completed &&
+                        !events.status().active() && requests.size() == count,
+                    "provider loss retires the unresolved event exactly once without retry");
+        armFixture();
+        reply(sample("fresh grant"));
+        submitOn("alpha", "fresh");
+        terminal("fresh", "completed");
+        events.disable();
+    }
+
     const auto classifySample = fixture.classify;
     std::vector<int> checks;
     fixture.prepare = [&, n = 0](bool, Source::Call, Source::Ready done) mutable {

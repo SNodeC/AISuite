@@ -70,7 +70,7 @@ namespace ai::openai::codex::frontend {
                 if (auto request = pending_.extract(*id)) {
                     const auto& pending = request.mapped();
                     if (!pending.interrupt.empty() && !payload->contains("error")) {
-                        observations_.turns_[pending.interrupt] = true;
+                        observations_.turns_[{pending.conversation, pending.interrupt}] = true;
                     }
                     if (!pending.conversation.empty()) {
                         observations_.submitted(pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload));
@@ -255,7 +255,8 @@ namespace ai::openai::codex::frontend {
                     }
                     pending.terminals->capacity = std::max(pending.terminals->capacity, capacity);
                 } else if (const auto id = params->find("turnId");
-                           bound && id != params->end() && id->is_string() && *id != observations_.lastTerminal_) {
+                           id != params->end() && id->is_string() &&
+                           ((bound && *id != observations_.lastTerminal_) || observations_.turns_.contains({pending.conversation, *id}))) {
                     pending.interrupt = *id;
                 }
             }
@@ -272,6 +273,10 @@ namespace ai::openai::codex::frontend {
         } else if (sent && !observation) {
             if (closing && grant == observations_.epoch_) {
                 observations_.invalidate("conversation closing");
+            } else if (request && message.at("method") == "turn/interrupt") {
+                if (auto pending = pending_.find(*protocol::jsonRpcIdKey(message)); pending != pending_.end()) {
+                    pending->second.handedOff = true;
+                }
             }
             if (const auto raw = rawHandler_) {
                 try {
