@@ -300,16 +300,38 @@ class Controller(unittest.TestCase):
         raw = 'raw {"jsonrpc":"2.0","id":902,"method":"turn/interrupt","params":{"threadId":"alpha","turnId":"T"}}'
         self.rearm_interruption(raw, "disable", "enable", True)
 
-    def rearm_interruption(self, command, stop, start, late):
+    def test_suspend_then_interrupt_typed(self):
+        self.rearm_interruption("interrupt alpha T", "suspend", "resume", False, during=True)
+
+    def test_suspend_then_interrupt_raw(self):
+        raw = 'raw {"jsonrpc":"2.0","id":902,"method":"turn/interrupt","params":{"threadId":"alpha","turnId":"T"}}'
+        self.rearm_interruption(raw, "suspend", "resume", True, during=True)
+
+    def rearm_interruption(self, command, stop, start, late, during=False):
         self.launch("alpha", "--event-policy", "turn")
         self.provider()
         self.resolve()
         retired = self.prepare_source()
-        self.command("turn alpha test")
-        self.read("turn/start")
         turn = {"id": "T", "status": "inProgress", "items": []}
-        self.reply(turn=turn)
-        self.notify("turn/started", turn=turn)
+
+        def disarm():
+            self.command("events " + stop)
+            self.barrier()
+            self.deliver(retired)
+            self.sync_peer()
+            self.barrier()
+
+        if during:
+            disarm()
+            # A normal read can identify work whose start the observation binding never witnessed.
+            self.command('raw {"jsonrpc":"2.0","id":903,"method":"thread/read","params":{"threadId":"alpha","includeTurns":true}}')
+            self.assertTrue(self.read("thread/read")["includeTurns"])
+            self.reply(thread={"id": "alpha", "status": {"type": "active", "activeFlags": []}, "turns": [turn]})
+        else:
+            self.command("turn alpha test")
+            self.read("turn/start")
+            self.reply(turn=turn)
+            self.notify("turn/started", turn=turn)
         self.sync_peer()
         self.command(command)
         self.assertEqual(self.read("turn/interrupt"), {"threadId": "alpha", "turnId": "T"})
@@ -317,11 +339,8 @@ class Controller(unittest.TestCase):
         if not late:
             self.reply()
             self.sync_peer()
-        self.command("events " + stop)
-        self.barrier()
-        self.deliver(retired)
-        self.sync_peer()
-        self.barrier()
+        if not during:
+            disarm()
         self.command("events " + start)
         self.resolve()
         wait = self.prepare_source()
@@ -333,6 +352,53 @@ class Controller(unittest.TestCase):
         self.barrier()
         self.notify("turn/completed", turn={**turn, "status": "interrupted"})
         self.resolve()
+        self.assertEqual(json.loads(self.read("turn/start")["toolOutput"]["output"])["id"], 2)
+
+    def test_closed_before_start_ack(self):
+        self.resume_retired("thread/closed")
+
+    def test_archived_before_interrupt_ack(self):
+        self.resume_retired("thread/archived")
+
+    def resume_retired(self, retirement):
+        self.launch("alpha", "--event-policy", "turn")
+        self.provider()
+        self.resolve()
+        old = self.prepare_source()
+        self.command("turn alpha test")
+        self.read("turn/start")
+        turn = {"id": "old", "status": "inProgress", "items": []}
+        self.notify("turn/started", turn=turn)
+        result = {"turn": turn}
+        if retirement == "thread/archived":
+            self.reply(turn=turn)
+            self.sync_peer()
+            self.command("interrupt alpha old")
+            self.read("turn/interrupt")
+            result = {}
+        request = self.request["id"]
+        self.notify(retirement)
+        self.deliver(old)
+        if retirement == "thread/archived":
+            self.notify("thread/unarchived")
+        self.sync_peer()
+        self.barrier()
+        self.command("events enable")
+        self.read("thread/read")
+        self.reply(thread={"id": "alpha", "status": {"type": "notLoaded"}})
+        self.assertEqual(self.read("thread/resume")["threadId"], "alpha")
+        self.reply(thread={"id": "alpha", "status": {"type": "idle"}, "turns": []})
+        wait = self.prepare_source()
+        self.send(kind="appserver", payload={"id": request, "result": result})
+        self.deliver(wait, 2)
+        self.sync_peer()
+        # Hold the eligibility response until the peer has drained both requests.
+        self.command('raw {"jsonrpc":"2.0","id":903,"method":"thread/list","params":{}}')
+        self.assertEqual(self.read("thread/read"), {"threadId": "alpha"})
+        eligibility = self.request["id"]
+        self.read("thread/list")
+        self.reply(data=[])
+        self.send(kind="appserver", payload={"id": eligibility, "result": {"thread": {"id": "alpha", "status": {"type": "idle"}}}})
         self.assertEqual(json.loads(self.read("turn/start")["toolOutput"]["output"])["id"], 2)
 
     def test_interrupted_event_survives_resume(self):

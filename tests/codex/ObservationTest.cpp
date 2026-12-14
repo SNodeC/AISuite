@@ -1604,6 +1604,229 @@ int main(int argc, char** argv) {
         events.disable();
     }
 
+    // Ordinary requests are admitted by the controller even between observation grants.
+    for (bool raw : {false, true}) {
+        for (bool known : {false, true}) {
+            for (const std::string order : {"early", "late", "terminal-first", "settled", "synchronous", "refused", "replaced"}) {
+                const auto scenario = order + (known ? " known" : " unseen") + (raw ? " raw" : " typed") + " during suspension";
+                armFixture();
+                if (known) {
+                    started("interrupted");
+                }
+                events.suspend();
+                reply(sample("withdrawn"));
+                if (order == "settled") {
+                    terminal("interrupted", "completed");
+                }
+                otherThread("interrupted");
+                sdk.setSender([&](const Json& envelope) {
+                    if (order == "synchronous") {
+                        terminal("interrupted", "completed");
+                    }
+                    return order != "refused" && send(envelope);
+                });
+                Json id = interrupt.at("id");
+                int callbacks = 0;
+                if (raw) {
+                    test.expect(sdk.sendRawJson(interrupt) == (order != "refused"), scenario + " transport result");
+                } else {
+                    id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), [&](auto& response) {
+                        ++callbacks;
+                        test.expect(static_cast<bool>(response) == (order != "refused" && order != "replaced"),
+                                    scenario + " caller result");
+                    });
+                }
+                sdk.setSender(send);
+                count = requests.size();
+                if (order == "early") {
+                    respond(id, Json::object());
+                } else if (order == "terminal-first") {
+                    terminal("interrupted", "interrupted");
+                } else if (order == "replaced") {
+                    sdk.receive(protocol::providerEvent("ready", sdk.providerGeneration() + 1, 23));
+                }
+                test.expect(!events.status().active() && requests.size() == count, scenario + " cannot authorize reception");
+                events.resume();
+                discoverOn("alpha");
+                if (order != "early" && order != "refused") {
+                    respond(id, Json::object());
+                }
+                test.expect(callbacks == (raw ? 0 : 1), scenario + " completes once");
+                count = requests.size();
+                activity("idle");
+                otherThread("interrupted");
+                reply(sample("after suspension"));
+                const bool live = order == "early" || order == "late" || (order == "refused" && known);
+                if (live) {
+                    test.expect(requests.size() == count && events.status().reason == (order == "refused" ? "active turn" : "cancelling"),
+                                scenario + " waits for the matching terminal");
+                    if (requests.size() == count) {
+                        terminal("interrupted", "interrupted");
+                    }
+                }
+                test.expect(requests.size() == count + 1, scenario + " permits exactly one eligibility check");
+                if (requests.size() > count) {
+                    submitOn("alpha", "after-suspension");
+                    terminal("after-suspension", "completed");
+                }
+                events.disable();
+            }
+        }
+    }
+
+    // Closing a conversation retires coordination, not completion of its already admitted requests.
+    for (const std::string close : {"thread/closed", "thread/archived"}) {
+        for (const std::string operation : {"start", "raw interrupt", "typed interrupt"}) {
+            for (const std::string order : {"before", "after", "resumed", "pending"}) {
+                const auto scenario = operation + " acknowledgement " + order + " " + close;
+                armFixture();
+                const auto wait = requests.back().at("id");
+                started("interrupted");
+                Json id;
+                int callbacks = 0;
+                const auto completed = [&](auto& response) {
+                    ++callbacks;
+                    test.expect(static_cast<bool>(response), scenario + " preserves the actual response");
+                };
+                if (operation == "start") {
+                    id = sdk.turnStart(codex::generated::v2::TurnStartParams(ordinary.at("params")), completed);
+                } else if (operation == "typed interrupt") {
+                    id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), completed);
+                } else {
+                    test.expect(sdk.sendRawJson(interrupt), scenario + " admitted");
+                    id = interrupt.at("id");
+                }
+                const auto complete = [&] {
+                    if (operation == "start") {
+                        acknowledge(id, "interrupted");
+                    } else {
+                        respond(id, Json::object());
+                    }
+                };
+                if (order == "before") {
+                    complete();
+                }
+                notification(close, {});
+                notification(close, {});
+                respond(wait, sample("withdrawn"));
+                if (order == "after") {
+                    complete();
+                }
+                test.expect(!events.status().active(), scenario + " cannot reauthorize a closed conversation");
+                if (close == "thread/archived") {
+                    notification("thread/unarchived", {});
+                }
+                events.resume();
+                thread("notLoaded");
+                test.expect(requests.back().at("method") == "thread/resume", scenario + " resumes the exact thread");
+                thread("idle");
+                reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+                if (order == "resumed") {
+                    complete();
+                }
+                count = requests.size();
+                reply(sample("fresh"));
+                test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read",
+                            scenario + " allows progress without a synthetic terminal");
+                if (order == "pending") {
+                    if (operation == "raw interrupt") {
+                        test.expect(!sdk.sendRawJson(interrupt), scenario + " retains the pending request ID");
+                    }
+                    complete();
+                }
+                test.expect(callbacks == (operation == "raw interrupt" ? 0 : 1), scenario + " typed completion exactly once");
+                if (requests.size() > count) {
+                    submitOn("alpha", "after-close");
+                    terminal("after-close", "completed");
+                }
+                events.disable();
+                notification(close, {});
+            }
+        }
+    }
+
+    armFixture();
+    const auto retiredWait = requests.back().at("id");
+    const auto retiredStart = ordinaryStart();
+    test.expect(sdk.sendRawJson(interrupt), "start and interrupt overlap at retirement");
+    auto foreign = ordinary;
+    foreign["params"]["threadId"] = "beta";
+    test.expect(sdk.sendRawJson(foreign), "another conversation has its own pending start");
+    notification("thread/closed", {});
+    respond(retiredWait, sample("retired"));
+    events.resume();
+    discoverOn("alpha");
+    const auto newWait = requests.back().at("id");
+    const auto newStart = ordinaryStart();
+    acknowledge(retiredStart, "old");
+    respond(interrupt.at("id"), Json::object());
+    count = requests.size();
+    respond(newWait, sample("resumed"));
+    activity("idle");
+    test.expect(requests.size() == count, "retired responses cannot release a newer pending start");
+    terminal("new", "completed");
+    acknowledge(newStart, "new");
+    test.expect(requests.size() == count + 1, "only new work coordinates the resumed conversation");
+    if (requests.size() > count) {
+        submitOn("alpha", "fresh");
+        terminal("fresh", "completed");
+    }
+    events.disable();
+    notification("thread/closed", {});
+    events.enable(second, fixture);
+    discoverOn("beta");
+    acknowledge(foreign.at("id"), "old");
+    count = requests.size();
+    reply(sample("independent"));
+    test.expect(requests.size() == count, "retirement leaves the other conversation's work intact");
+    otherThread("old");
+    submitOn("beta", "independent");
+    otherThread("independent");
+    events.disable();
+
+    for (bool replaceProvider : {false, true}) {
+        armFixture();
+        const auto oldWait = requests.back().at("id");
+        int completions = 0;
+        const auto request = sdk.turnStart(codex::generated::v2::TurnStartParams(ordinary.at("params")), [&](auto& response) {
+            ++completions;
+            test.expect(response.jsonRpcErrorCode() == (replaceProvider ? -32002 : -32001), "caller receives the actual retirement error");
+        });
+        notification("thread/closed", {});
+        respond(oldWait, sample("withdrawn"));
+        if (replaceProvider) {
+            sdk.receive(protocol::providerEvent("ready", sdk.providerGeneration() + 1, 24));
+        }
+        events.resume();
+        discoverOn("alpha");
+        const auto wait = requests.back().at("id");
+        sdk.receive({{"kind", "appserver"}, {"payload", protocol::jsonRpcError(request, -32001, "refused")}});
+        acknowledge(request, "duplicate");
+        test.expect(completions == 1 && events.status().active(), "late error and duplicate cannot affect a resumed grant");
+        respond(wait, sample("still authorized"));
+        submitOn("alpha", "new work");
+        terminal("new work", "completed");
+        events.disable();
+    }
+
+    for (bool early : {false, true}) {
+        const auto before = events.status();
+        armFixture();
+        reply(sample("event"));
+        resolveOn("alpha");
+        const auto event = requests.back().at("id");
+        notification("thread/closed", {});
+        if (early) {
+            terminal("event", "failed");
+        }
+        acknowledge(event, "event");
+        test.expect(!events.status().active() && events.status().failed == before.failed + early,
+                    "closure does not invent an event outcome or restore a grant");
+        terminal("event", "failed");
+        test.expect(events.status().failed == before.failed + 1 && events.status().uncertain == before.uncertain,
+                    "retired conversation keeps its independently correlated outcome exactly once");
+    }
+
     const auto classifySample = fixture.classify;
     std::vector<int> checks;
     fixture.prepare = [&, n = 0](bool, Source::Call, Source::Ready done) mutable {

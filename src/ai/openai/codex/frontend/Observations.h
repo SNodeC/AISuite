@@ -62,7 +62,7 @@ namespace ai::openai::codex::frontend {
             std::size_t capacity = 0;
             bool overflow = false;
         };
-        void submitted(const std::string& conversation, const nlohmann::json& message, const Terminals* early, bool event);
+        void submitted(const std::string& conversation, const nlohmann::json& message, const Terminals* early, bool event, bool retired);
         void finished(const std::string& status);
         template <typename Operation, typename Callback>
         void request(nlohmann::json params, Callback callback, McpSource::Classify consuming = nullptr);
@@ -86,7 +86,7 @@ namespace ai::openai::codex::frontend {
         Pending pending_ = Pending::None;
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
-        std::string lastTerminal_; // Most recent completion in this grant, including just before interrupt admission
+        Turn lastTerminal_; // Last completion on the selected thread, even while reception is suspended
         std::optional<Turn> eventTurn_;
         std::map<Turn, bool> turns_; // Live turns and their interruption state
         std::optional<agent::Observation> held_;

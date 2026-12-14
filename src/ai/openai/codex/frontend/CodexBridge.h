@@ -180,6 +180,7 @@ namespace ai::openai::codex::frontend {
             std::string interrupt; // Target until acknowledgement or matching terminal notification
             std::shared_ptr<Observations::Terminals> terminals;
             bool handedOff = false;
+            bool retired = false; // Thread closed or archived while the caller still awaits a response
             void complete(const nlohmann::json& message) const noexcept;
         };
 

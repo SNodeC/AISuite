@@ -68,7 +68,6 @@ namespace ai::openai::codex::frontend {
                 ++status_.dropped;
                 held_.reset();
             }
-            lastTerminal_.clear();
             // A sender may retire this grant inline, before handing off an unseen target.
             for (auto& [key, request] : sdk_.pending_) {
                 if (!request.interrupt.empty() && !request.handedOff && !turns_.contains({request.conversation, request.interrupt})) {
@@ -395,7 +394,7 @@ namespace ai::openai::codex::frontend {
                 }
             }
             for (const auto& [key, request] : sdk_.pending_) {
-                if (request.conversation == binding.conversation) {
+                if (!request.retired && request.conversation == binding.conversation) {
                     busy = true;
                     cancelling = cancelling || !request.interrupt.empty();
                 }
@@ -456,6 +455,7 @@ namespace ai::openai::codex::frontend {
 
     void Observations::disconnected() {
         turns_.clear();
+        lastTerminal_ = {};
         const bool unresolved = eventTurn_.has_value();
         if (unresolved) {
             eventTurn_.reset();
@@ -468,8 +468,8 @@ namespace ai::openai::codex::frontend {
         }
     }
 
-    void Observations::submitted(const std::string& conversation, const Json& message, const Terminals* early, bool event) {
-        const bool current = authorized() && conversation == status_.binding.conversation;
+    void Observations::submitted(const std::string& conversation, const Json& message, const Terminals* early, bool event, bool retired) {
+        const bool current = !retired && authorized() && conversation == status_.binding.conversation;
         if (message.contains("error")) {
             if (current && !event) {
                 invalidate("user turn operation refused, reconcile conversation");
@@ -495,7 +495,9 @@ namespace ai::openai::codex::frontend {
                     invalidate(name.empty() ? "turn identity unavailable" : "turn ordering uncertain");
                 }
             } else {
-                turns_.try_emplace(Turn{conversation, name}, false);
+                if (!retired) {
+                    turns_.try_emplace(Turn{conversation, name}, false);
+                }
                 if (event) {
                     eventTurn_.emplace(conversation, name);
                 }
@@ -530,34 +532,37 @@ namespace ai::openai::codex::frontend {
             const bool terminal = method == "turn/completed" && !id.empty();
             const bool outcome = terminal && eventTurn_ == Turn{thread, id};
             const bool closed = method == "thread/closed" || method == "thread/archived";
-            if (closed) {
-                std::erase_if(turns_, [&](const auto& entry) {
-                    return entry.first.first == thread;
-                });
-            } else if (terminal) {
-                turns_.erase({thread, id});
+            const bool completed = terminal && (lastTerminal_ != Turn{thread, id} || turns_.contains({thread, id}) || outcome);
+            if (closed || terminal) {
                 const auto status = field("status");
-                if (outcome) {
-                    finished(status);
-                    eventTurn_.reset();
+                if (closed) {
+                    std::erase_if(turns_, [&](const auto& entry) {
+                        return entry.first.first == thread;
+                    });
+                } else {
+                    turns_.erase({thread, id});
+                    if (outcome) {
+                        finished(status);
+                        eventTurn_.reset();
+                    }
                 }
-                Terminals* early = nullptr;
                 for (auto& [key, request] : sdk_.pending_) {
                     if (thread == request.conversation) {
-                        if (request.terminals) {
-                            early = request.terminals.get();
+                        if (closed) {
+                            request.retired = true;
+                        } else if (const auto& early = request.terminals) {
+                            if (early->outcomes.size() < early->capacity) {
+                                early->outcomes.try_emplace(id, status);
+                            } else if (!early->outcomes.contains(id)) {
+                                early->overflow = true;
+                            }
                         } else if (request.interrupt == id) {
                             request.interrupt.clear();
                         }
                     }
                 }
-                if (early && early->outcomes.size() < early->capacity) {
-                    early->outcomes.emplace(id, status);
-                } else if (early && !early->outcomes.contains(id)) {
-                    early->overflow = true;
-                }
             }
-            if (authorized() && thread == status_.binding.conversation) {
+            if (thread == status_.binding.conversation && (terminal || authorized())) {
                 if (closed) {
                     invalidate("conversation unavailable");
                 } else if (method == "turn/started" && !id.empty()) {
@@ -575,8 +580,8 @@ namespace ai::openai::codex::frontend {
                     } else {
                         invalidate("conversation unavailable");
                     }
-                } else if (terminal && id != lastTerminal_) {
-                    lastTerminal_ = id;
+                } else if (completed) {
+                    lastTerminal_ = {thread, id};
                     ++activityRevision_;
                     threadActive_ = false;
                     disposition();

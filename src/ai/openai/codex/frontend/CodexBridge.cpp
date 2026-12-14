@@ -69,11 +69,12 @@ namespace ai::openai::codex::frontend {
             if (type == Kind::Response && id) {
                 if (auto request = pending_.extract(*id)) {
                     const auto& pending = request.mapped();
-                    if (!pending.interrupt.empty() && !payload->contains("error")) {
+                    if (!pending.retired && !pending.interrupt.empty() && !payload->contains("error")) {
                         observations_.turns_[{pending.conversation, pending.interrupt}] = true;
                     }
                     if (!pending.conversation.empty()) {
-                        observations_.submitted(pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload));
+                        observations_.submitted(
+                            pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload), pending.retired);
                     }
                     pending.complete(*payload);
                 }
@@ -236,8 +237,8 @@ namespace ai::openai::codex::frontend {
             const auto& params = message.find("params");
             const auto& method = message.at("method");
             const auto thread = params != message.end() && params->is_object() ? params->value("threadId", nlohmann::json()) : nullptr;
-            const bool bound = observations_.authorized() && thread == observations_.status().binding.conversation;
-            closing = bound && (method == "thread/archive" || method == "thread/unsubscribe");
+            closing = observations_.authorized() && thread == observations_.status().binding.conversation &&
+                      (method == "thread/archive" || method == "thread/unsubscribe");
             if (thread.is_string() && (method == "turn/start" || method == "turn/interrupt")) {
                 auto& pending = pending_.at(*protocol::jsonRpcIdKey(message));
                 pending.conversation = thread;
@@ -245,7 +246,7 @@ namespace ai::openai::codex::frontend {
                     // Allow one prior turn plus the peak number of overlapping starts on this thread.
                     std::size_t capacity = 2;
                     for (const auto& [key, peer] : pending_) {
-                        if (&peer != &pending && peer.terminals && peer.conversation == pending.conversation) {
+                        if (!peer.retired && peer.terminals && peer.conversation == pending.conversation) {
                             pending.terminals = peer.terminals;
                             ++capacity;
                         }
@@ -254,9 +255,9 @@ namespace ai::openai::codex::frontend {
                         pending.terminals = std::make_shared<Observations::Terminals>();
                     }
                     pending.terminals->capacity = std::max(pending.terminals->capacity, capacity);
-                } else if (const auto id = params->find("turnId");
-                           id != params->end() && id->is_string() &&
-                           ((bound && *id != observations_.lastTerminal_) || observations_.turns_.contains({pending.conversation, *id}))) {
+                } else if (const auto id = params->find("turnId"); id != params->end() && id->is_string() &&
+                                                                   (observations_.lastTerminal_ != Observations::Turn{thread, *id} ||
+                                                                    observations_.turns_.contains({thread, *id}))) {
                     pending.interrupt = *id;
                 }
             }
@@ -265,7 +266,8 @@ namespace ai::openai::codex::frontend {
         const bool sent = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});
         if (!sent && request) {
             if (auto failed = pending_.extract(*protocol::jsonRpcIdKey(message))) {
-                if (!observation && failed.mapped().conversation == observations_.status().binding.conversation) {
+                if (!observation && !failed.mapped().retired &&
+                    failed.mapped().conversation == observations_.status().binding.conversation) {
                     observations_.disposition();
                 }
                 failed.mapped().complete(protocol::jsonRpcError(message.at("id"), -32020, "frontend bridge transport rejected request"));
