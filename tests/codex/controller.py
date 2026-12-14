@@ -229,11 +229,7 @@ class Controller(unittest.TestCase):
         self.command("quit")
         self.assertEqual(self.child.wait(timeout=2), 0)
 
-    def test_terminal(self):
-        import time
-        self.launch("alpha", "--event-policy", "turn")
-        self.provider()
-        self.resolve()
+    def prepare_source(self):
         self.read("mcpServerStatus/list")
         self.reply(data=[{"name": "mqtt", "tools": {"mqtt_wait": {}}}])
         self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_status")
@@ -241,9 +237,133 @@ class Controller(unittest.TestCase):
         self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_subscriptions")
         self.reply(structuredContent={"subscriptions": [{"filter": "test/in", "desired": True, "state": "active"}]})
         self.assertEqual(self.read("mcpServer/tool/call")["tool"], "mqtt_wait")
-        self.reply(structuredContent={"status": "message",
-                                     "message": dict(id=1, topic="test/in", encoding="utf8", payload="data", bytes=4,
-                                                     retained=False, dup=False, qos=0, receivedMs=time.time_ns() // 1000000)})
+        return self.request["id"]
+
+    def deliver(self, wait, sample_id=1):
+        import time
+        document = dict(id=sample_id, topic="test/in", encoding="utf8", payload="data", bytes=4,
+                        retained=False, dup=False, qos=0, receivedMs=time.time_ns() // 1000000)
+        self.send(kind="appserver", payload={"id": wait, "result": {"structuredContent": {"status": "message", "message": document}}})
+
+    def notify(self, method, **params):
+        self.send(kind="appserver", payload={"method": method, "params": {"threadId": "alpha", **params}})
+
+    def sync_peer(self):
+        # Wait until the controller has processed earlier frames before issuing a stdin barrier.
+        self.send(kind="bridge.diagnostic", code="marker")
+        frame = {}
+        while frame.get("code") != "marker":
+            frame = json.loads(self.child.stdout.readline())
+
+    def interrupt_existing(self, command):
+        self.launch("alpha", "--event-policy", "turn")
+        self.command("events disable")
+        self.barrier()
+        self.provider()
+        self.assertTrue(select.select([self.ready], [], [], 2)[0])
+        self.assertEqual(os.read(self.ready, 64), b"ready\n")
+        self.command("turn alpha test")
+        self.read("turn/start")
+        turn = {"id": "T", "status": "inProgress", "items": []}
+        self.reply(turn=turn)
+        self.notify("turn/started", turn=turn)
+        self.sync_peer()
+        self.command("events enable")
+        self.read("thread/read")
+        active = {"type": "active", "activeFlags": []}
+        self.notify("thread/status/changed", status=active)
+        self.reply(thread={"id": "alpha", "status": active})
+        wait = self.prepare_source()
+        self.command(command)
+        self.assertEqual(self.read("turn/interrupt"), {"threadId": "alpha", "turnId": "T"})
+        self.reply()
+        self.deliver(wait)
+        self.notify("thread/status/changed", status={"type": "idle"})
+        self.sync_peer()
+        self.barrier()
+        self.notify("turn/completed", turn={**turn, "status": "interrupted"})
+        self.resolve()
+        params = self.read("turn/start")
+        self.assertEqual(params["input"], [])
+        self.assertEqual(json.loads(params["toolOutput"]["output"])["payload"], "data")
+
+    def test_interrupt_existing_typed(self):
+        self.interrupt_existing("interrupt alpha T")
+
+    def test_interrupt_existing_raw(self):
+        self.interrupt_existing('raw {"jsonrpc":"2.0","id":900,"method":"turn/interrupt","params":{"threadId":"alpha","turnId":"T"}}')
+
+    def test_interrupted_event_survives_resume(self):
+        self.launch("alpha", "--event-policy", "turn", "--event-interval-ms", "60000")
+        self.provider()
+        self.resolve()
+        self.deliver(self.prepare_source())
+        self.resolve()
+        self.assertEqual(json.loads(self.read("turn/start")["toolOutput"]["output"])["id"], 1)
+        turn = {"id": "T", "status": "inProgress", "items": []}
+        self.reply(turn=turn)
+        self.notify("turn/started", turn=turn)
+        self.sync_peer()
+        self.command("events suspend")
+        self.command("events resume")
+        self.read("thread/read")
+        active = {"type": "active", "activeFlags": []}
+        self.notify("thread/status/changed", status=active)
+        self.reply(thread={"id": "alpha", "status": active})
+        wait = self.prepare_source()
+        self.command("interrupt alpha T")
+        self.assertEqual(self.read("turn/interrupt"), {"threadId": "alpha", "turnId": "T"})
+        self.reply()
+        self.deliver(wait, 2)
+        self.notify("thread/status/changed", status={"type": "idle"})
+        self.sync_peer()
+        self.barrier()
+        self.notify("turn/completed", turn={**turn, "status": "interrupted"})
+        self.resolve()
+        self.assertEqual(json.loads(self.read("turn/start")["toolOutput"]["output"])["id"], 2)
+        self.reply(turn={**turn, "id": "U"})
+        self.notify("turn/completed", turn={**turn, "status": "interrupted"})
+        self.notify("turn/completed", turn={**turn, "id": "U", "status": "completed"})
+        self.sync_peer()
+        self.command("events status")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        reports = [json.loads(line) for line in output.splitlines() if '"client.observations"' in line]
+        self.assertEqual(tuple(reports[-1][field] for field in ("started", "interrupted", "completed", "uncertain", "dropped")),
+                         (2, 1, 1, 0, 0))
+
+    def test_stale_unloaded_eligibility(self):
+        self.stale_eligibility("notLoaded")
+
+    def test_stale_idle_eligibility(self):
+        self.stale_eligibility("idle")
+
+    def stale_eligibility(self, snapshot):
+        self.launch("alpha", "--event-policy", "turn")
+        self.provider()
+        self.resolve()
+        self.deliver(self.prepare_source())
+        self.read("thread/read")
+        old = self.request["id"]
+        self.command("resume alpha")
+        self.read("thread/resume")
+        self.reply(thread={"id": "alpha", "status": {"type": "idle"}})
+        self.notify("thread/status/changed", status={"type": "idle"})
+        self.send(kind="appserver", payload={"id": old, "result": {"thread": {"id": "alpha", "status": {"type": snapshot}}}})
+        self.sync_peer()
+        self.command("threads")
+        self.assertEqual(self.read("thread/read"), {"threadId": "alpha"})
+        fresh = self.request["id"]
+        self.read("thread/list")
+        self.reply(data=[])
+        self.send(kind="appserver", payload={"id": fresh, "result": {"thread": {"id": "alpha", "status": {"type": "idle"}}}})
+        self.assertEqual(self.read("turn/start")["input"], [])
+
+    def test_terminal(self):
+        self.launch("alpha", "--event-policy", "turn")
+        self.provider()
+        self.resolve()
+        self.deliver(self.prepare_source())
         self.resolve()
         self.assertEqual(self.read("turn/start")["input"], [])
         self.reply(turn={"id": "event", "status": "inProgress"})

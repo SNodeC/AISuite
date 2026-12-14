@@ -69,6 +69,9 @@ namespace ai::openai::codex::frontend {
             if (type == Kind::Response && id) {
                 if (auto request = pending_.extract(*id)) {
                     const auto& pending = request.mapped();
+                    if (!pending.interrupt.empty() && !payload->contains("error")) {
+                        observations_.turns_[pending.interrupt] = true;
+                    }
                     if (!pending.conversation.empty()) {
                         observations_.submitted(pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload));
                     }
@@ -189,7 +192,7 @@ namespace ai::openai::codex::frontend {
             id = prefix + std::to_string(nextRequestNumber_++);
             key = nlohmann::json(id).dump();
         } while (pending_.contains(key));
-        Pending request{std::move(handler), {}, {}};
+        Pending request{std::move(handler), {}, {}, {}};
         if (!connectionId_ || !providerReady_) {
             request.complete(protocol::jsonRpcError(id,
                                                     connectionId_ ? -32002 : -32021,
@@ -228,13 +231,16 @@ namespace ai::openai::codex::frontend {
     bool CodexBridge::sendAppServerMessage(const nlohmann::json& message) {
         const bool request = protocol::classifyJsonRpc(message) == protocol::JsonRpcKind::Request;
         const bool observation = request && observationMessage(message);
+        bool closing = false;
         if (request) {
             const auto& params = message.find("params");
             const auto& method = message.at("method");
-            if (params != message.end() && params->is_object() && params->contains("threadId") && params->at("threadId").is_string() &&
-                (method == "turn/start" || method == "turn/interrupt")) {
+            const auto thread = params != message.end() && params->is_object() ? params->value("threadId", nlohmann::json()) : nullptr;
+            const bool bound = observations_.authorized() && thread == observations_.status().binding.conversation;
+            closing = bound && (method == "thread/archive" || method == "thread/unsubscribe");
+            if (thread.is_string() && (method == "turn/start" || method == "turn/interrupt")) {
                 auto& pending = pending_.at(*protocol::jsonRpcIdKey(message));
-                pending.conversation = params->at("threadId").get<std::string>();
+                pending.conversation = thread;
                 if (method == "turn/start") {
                     // Allow one prior turn plus the peak number of overlapping starts on this thread.
                     std::size_t capacity = 2;
@@ -248,6 +254,9 @@ namespace ai::openai::codex::frontend {
                         pending.terminals = std::make_shared<Observations::Terminals>();
                     }
                     pending.terminals->capacity = std::max(pending.terminals->capacity, capacity);
+                } else if (const auto id = params->find("turnId");
+                           bound && id != params->end() && id->is_string() && *id != observations_.lastTerminal_) {
+                    pending.interrupt = *id;
                 }
             }
         }
@@ -261,8 +270,8 @@ namespace ai::openai::codex::frontend {
                 failed.mapped().complete(protocol::jsonRpcError(message.at("id"), -32020, "frontend bridge transport rejected request"));
             }
         } else if (sent && !observation) {
-            if (request && grant == observations_.epoch_) {
-                observations_.submitting(message);
+            if (closing && grant == observations_.epoch_) {
+                observations_.invalidate("conversation closing");
             }
             if (const auto raw = rawHandler_) {
                 try {

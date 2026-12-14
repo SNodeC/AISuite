@@ -657,6 +657,104 @@ int main(int argc, char** argv) {
         }
     }
 
+    for (const std::string stage : {"initial", "resumed", "eligibility"}) {
+        for (const std::string snapshot : {"active", "idle", "notLoaded"}) {
+            for (bool live : {true, false}) {
+                const auto scenario = stage + " " + snapshot + (live ? " after new work" : " after settlement");
+                if (stage == "eligibility") {
+                    armFixture();
+                    reply(sample(scenario));
+                } else {
+                    events.enable(binding, fixture);
+                    if (stage == "resumed") {
+                        events.suspend();
+                        events.resume();
+                        thread("active");
+                    }
+                }
+                test.expect(requests.back().at("method") == "thread/read", scenario + " begins with a read");
+                started("newer");
+                if (!live) {
+                    terminal("newer", "completed");
+                }
+                activity("idle");
+                const auto prior = events.status();
+                count = requests.size();
+                thread(snapshot);
+                if (stage != "eligibility") {
+                    if (snapshot == "notLoaded") {
+                        test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read",
+                                    scenario + " verifies loading before discovery");
+                        thread("idle");
+                    }
+                    test.expect(requests.back().at("method") == "mcpServerStatus/list", scenario + " resolves the correct source");
+                    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+                    count = requests.size();
+                    reply(sample(scenario));
+                }
+                test.expect(events.status().active() && events.status().dropped == prior.dropped &&
+                                events.status().refused == prior.refused,
+                            scenario + " cannot discard the observation");
+                if (live) {
+                    test.expect(requests.size() == count && events.status().state == "deferred", scenario + " cannot retire a named turn");
+                    terminal("newer", "completed");
+                }
+                const bool premature = requests.size() > count && requests.back().at("method") == "thread/inject_items";
+                finishRead(count, scenario);
+                if (premature) {
+                    reply(Json::object());
+                }
+            }
+        }
+    }
+
+    for (bool foreign : {false, true}) {
+        armFixture();
+        reply(sample("unavailable"));
+        if (foreign) {
+            otherThread("irrelevant");
+        }
+        const auto prior = events.status();
+        count = requests.size();
+        thread("notLoaded");
+        test.expect(requests.size() == count && events.status().reason == "conversation unavailable" &&
+                        events.status().dropped == prior.dropped + 1 && events.status().refused == prior.refused + 1,
+                    "current unavailable conversation fails closed even when another thread changes");
+        events.disable();
+    }
+
+    armFixture();
+    reply(sample("wrong conversation"));
+    activity("idle");
+    count = requests.size();
+    reply({{"thread", {{"id", "beta"}, {"status", {{"type", "idle"}}}}}});
+    test.expect(!events.status().active() && events.status().reason == "conversation unavailable" && requests.size() == count,
+                "a superseded read still has to identify the authorized conversation");
+
+    armFixture();
+    reply(sample("foreign activity"));
+    otherThread("other");
+    count = requests.size();
+    thread("idle");
+    test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/inject_items",
+                "unrelated terminal activity does not require another read");
+    reply(Json::object());
+    events.disable();
+
+    armFixture();
+    reply(sample("one conflicting read"));
+    activity("idle");
+    count = requests.size();
+    thread("notLoaded");
+    test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read", "superseded availability is rechecked");
+    if (requests.size() > count) {
+        thread("active");
+        test.expect(requests.size() == count + 1 && events.status().state == "deferred", "stable active recheck stops reconciliation");
+        activity("idle");
+        finishRead(count + 1, "idle after stable active recheck");
+    }
+    events.disable();
+
     armFixture();
     reply(sample("during eligibility"));
     started("during eligibility");
@@ -731,39 +829,191 @@ int main(int argc, char** argv) {
         }
     }
 
-    armFixture();
-    reply(sample("deferred elsewhere"));
-    thread("active");
-    count = requests.size();
-    auto foreign = interrupt;
-    foreign["params"]["threadId"] = "beta";
-    writable = false;
-    test.expect(!sdk.sendRawJson(foreign), "unrelated transport refuses");
-    writable = true;
-    test.expect(events.status().state == "deferred" && requests.size() == count, "unrelated refusal cannot reconsider deferred data");
-    activity("idle");
-    finishRead(count, "unrelated refusal");
-
-    armFixture();
-    const auto oldWait = requests.back().at("id");
-    sdk.setSender([&](const Json& envelope) {
-        if (envelope.at("payload").at("method") == "turn/interrupt") {
-            events.disable();
+    // The controller can already know the turn when the observation grant starts.
+    for (const std::string phase : {"before", "during", "ack-first", "ack-last", "after", "overlap"}) {
+        for (bool raw : {false, true}) {
+            const auto scenario = (raw ? "existing raw " : "existing typed ") + phase;
+            const auto user = ordinaryStart();
+            acknowledge(user, "interrupted");
+            started("interrupted");
             events.enable(binding, fixture);
-        } else {
-            requests.push_back(envelope.at("payload"));
+            activity("active");
+            thread("active");
+            reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+            const auto wait = requests.back().at("id");
+            if (phase == "before") {
+                terminal("interrupted", "completed");
+            } else if (phase == "overlap") {
+                started("concurrent");
+            }
+            sdk.setSender([&](const Json& envelope) {
+                const auto& message = envelope.at("payload");
+                if (message.at("method") == "turn/interrupt") {
+                    if (phase == "ack-first") {
+                        respond(message.at("id"), Json::object());
+                    }
+                    if (phase == "during" || phase == "ack-last") {
+                        terminal("interrupted", "interrupted");
+                    }
+                    if (phase == "ack-last") {
+                        respond(message.at("id"), Json::object());
+                    }
+                } else {
+                    requests.push_back(message);
+                }
+                return true;
+            });
+            Json id = interrupt.at("id");
+            if (raw) {
+                test.expect(sdk.sendRawJson(interrupt), scenario + " handed off");
+            } else {
+                id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), {});
+            }
+            sdk.setSender(send);
+            count = requests.size();
+            if (phase != "ack-first" && phase != "ack-last") {
+                respond(id, Json::object());
+            }
+            activity("idle");
+            respond(wait, sample("held across idle"));
+            if (phase == "overlap") {
+                terminal("concurrent", "completed");
+            }
+            if (phase == "after" || phase == "overlap" || phase == "ack-first") {
+                test.expect(requests.size() == count && events.status().reason == "cancelling", scenario + " waits for its own terminal");
+                terminal("interrupted", "interrupted");
+            }
+            finishRead(count, scenario);
         }
-        return true;
-    });
-    test.expect(sdk.sendRawJson(interrupt), "grant replaced during accepted handoff");
-    respond(321, Json::object());
-    respond(oldWait, sample("withdrawn"));
-    thread("idle");
-    reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
-    count = requests.size();
-    reply(sample("replacement"));
-    finishRead(count, "an older interrupt cannot mark a replacement as cancelling");
-    sdk.setSender(send);
+    }
+
+    for (const std::string blocker : {"snapshot", "activity", "live", "cancelling", "pending", "none"}) {
+        for (const std::string method : {"turn/start", "turn/interrupt", "thread/list"}) {
+            for (bool raw : {false, true}) {
+                const auto scenario = blocker + (raw ? " raw refusal " : " typed refusal ") + method;
+                armFixture();
+                const auto wait = requests.back().at("id");
+                std::vector<std::string> pending;
+                if (blocker == "live" || blocker == "cancelling" || blocker == "none") {
+                    started("interrupted");
+                    if (blocker == "cancelling") {
+                        test.expect(sdk.sendRawJson(interrupt), "first interruption accepted");
+                        respond(interrupt.at("id"), Json::object());
+                    }
+                } else if (blocker == "activity") {
+                    activity("active");
+                } else if (blocker == "pending") {
+                    pending = {ordinaryStart(), ordinaryStart()};
+                }
+                respond(wait, sample("temporary refusal"));
+                if (blocker == "snapshot") {
+                    thread("active");
+                }
+                count = requests.size();
+                const auto prior = events.status();
+                int attempts = 0;
+                int errors = 0;
+                const auto failure = [&](auto& response) {
+                    if (response.jsonRpcErrorCode() == -32020) {
+                        ++errors;
+                    }
+                };
+                sdk.setSender([&](const Json& envelope) {
+                    const auto& message = envelope.at("payload");
+                    ++attempts;
+                    const bool releasing = blocker == "none";
+                    const bool accepted = releasing && message.at("method") == "thread/read";
+                    if (accepted) {
+                        requests.push_back(message);
+                    } else if (releasing && message.at("method") == method) {
+                        terminal("interrupted", "completed");
+                    }
+                    return accepted;
+                });
+                if (raw) {
+                    const auto request = method == "turn/start"       ? ordinary
+                                         : method == "turn/interrupt" ? interrupt
+                                                                      : Json{{"jsonrpc", "2.0"}, {"id", 81}, {"method", method}};
+                    test.expect(!sdk.sendRawJson(request), scenario + " raw refusal returned");
+                } else if (method == "turn/start") {
+                    sdk.turnStart(codex::generated::v2::TurnStartParams(ordinary.at("params")), failure);
+                } else if (method == "turn/interrupt") {
+                    sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), failure);
+                } else {
+                    sdk.threadList(codex::generated::v2::ThreadListParams(Json::object()), failure);
+                }
+                sdk.setSender(send);
+                test.expect(errors == (raw ? 0 : 1), scenario + " one refusal per typed call");
+                test.expect(attempts == (blocker == "none" ? 2 : 1), scenario + " reads only after the final hold retires");
+                if (blocker != "none") {
+                    test.expect(requests.size() == count && events.status().state == "deferred" && events.status().reason == prior.reason &&
+                                    events.status().dropped == prior.dropped && events.status().refused == prior.refused,
+                                scenario + " preserves the independent hold");
+                    if (blocker == "snapshot" || blocker == "activity") {
+                        activity("idle");
+                    } else if (blocker == "pending") {
+                        acknowledge(pending.front(), "one");
+                        terminal("one", "completed");
+                        test.expect(requests.size() == count, scenario + " still has a pending start");
+                        acknowledge(pending.back(), "two");
+                        terminal("two", "completed");
+                    } else {
+                        terminal("interrupted", "completed");
+                    }
+                }
+                finishRead(count, scenario);
+            }
+        }
+    }
+
+    for (bool raw : {false, true}) {
+        for (auto foreign : {ordinary, interrupt}) {
+            armFixture();
+            reply(sample("deferred elsewhere"));
+            thread("active");
+            count = requests.size();
+            foreign["params"]["threadId"] = "beta";
+            writable = false;
+            if (raw) {
+                test.expect(!sdk.sendRawJson(foreign), "unrelated transport refuses");
+            } else if (foreign.at("method") == "turn/start") {
+                sdk.turnStart(codex::generated::v2::TurnStartParams(foreign.at("params")), {});
+            } else {
+                sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(foreign.at("params")), {});
+            }
+            writable = true;
+            test.expect(events.status().state == "deferred" && requests.size() == count,
+                        "unrelated refusal cannot reconsider deferred data");
+            activity("idle");
+            finishRead(count, "unrelated refusal");
+        }
+
+        armFixture();
+        const auto oldWait = requests.back().at("id");
+        sdk.setSender([&](const Json& envelope) {
+            if (envelope.at("payload").at("method") == "turn/interrupt") {
+                events.disable();
+                events.enable(binding, fixture);
+            } else {
+                requests.push_back(envelope.at("payload"));
+            }
+            return true;
+        });
+        Json id = interrupt.at("id");
+        if (raw) {
+            test.expect(sdk.sendRawJson(interrupt), "grant replaced during accepted handoff");
+        } else {
+            id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), {});
+        }
+        respond(id, Json::object());
+        respond(oldWait, sample("withdrawn"));
+        thread("idle");
+        reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+        count = requests.size();
+        reply(sample("replacement"));
+        finishRead(count, "an older interrupt cannot mark a replacement as cancelling");
+        sdk.setSender(send);
+    }
 
     binding.policy = "turn";
     armFixture();
@@ -954,6 +1204,85 @@ int main(int argc, char** argv) {
     terminal("reused", "completed");
     test.expect(events.status().completed == lostBefore.completed + 1, "new generation correlates its own actual outcome");
     events.disable();
+
+    // The acknowledged event is still awaiting its outcome when the same controller resumes reception.
+    for (const std::string phase : {"quiet", "resolution", "handoff", "foreign", "terminal-first", "refused"}) {
+        for (bool raw : {false, true}) {
+            const auto scenario = (raw ? "raw resumed event " : "typed resumed event ") + phase;
+            const auto prior = events.status();
+            armFixture();
+            reply(sample("T"));
+            thread("idle");
+            test.expect(requests.back().at("method") == "turn/start", scenario + " submits T");
+            acknowledge(requests.back().at("id"), "interrupted");
+            started("interrupted");
+            events.suspend();
+            events.resume();
+            if (phase == "resolution" || phase == "terminal-first") {
+                activity("active");
+            }
+            thread("active");
+            reply({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+            const auto wait = requests.back().at("id");
+            sdk.setSender([&](const Json& envelope) {
+                if (envelope.at("payload").at("method") == "turn/interrupt") {
+                    if (phase == "handoff") {
+                        activity("active");
+                    } else if (phase == "foreign") {
+                        const Json params{{"threadId", "beta"}, {"status", {{"type", "active"}}}};
+                        sdk.receive({{"kind", "appserver"}, {"payload", {{"method", "thread/status/changed"}, {"params", params}}}});
+                    }
+                }
+                return phase != "refused";
+            });
+            Json id = interrupt.at("id");
+            if (raw) {
+                test.expect(sdk.sendRawJson(interrupt) == (phase != "refused"), scenario + " reports interrupt admission");
+            } else {
+                id = sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(interrupt.at("params")), {});
+            }
+            sdk.setSender(send);
+            if (phase != "terminal-first" && phase != "refused") {
+                respond(id, Json::object());
+            }
+            count = requests.size();
+            respond(wait, sample("U"));
+            activity("idle");
+            otherThread("interrupted");
+            test.expect(requests.size() == count && events.status().reason == (phase == "refused" ? "active turn" : "cancelling"),
+                        scenario + " holds U until T settles");
+            const auto advance = [&] {
+                test.expect(requests.size() == count + 1 && requests.back().at("method") == "thread/read",
+                            scenario + " requires fresh eligibility for U");
+                thread("idle");
+                test.expect(requests.back().at("method") == "turn/start" &&
+                                Json::parse(requests.back().at("params").at("toolOutput").at("output").get<std::string>()).at("key") == "U",
+                            scenario + " releases U exactly once");
+                acknowledge(requests.back().at("id"), "successor");
+            };
+            const bool premature = requests.size() > count;
+            if (premature) {
+                advance();
+            }
+            const auto outcome = phase == "refused" ? "completed" : "interrupted";
+            terminal("interrupted", outcome);
+            terminal("interrupted", outcome);
+            if (phase == "terminal-first") {
+                test.expect(requests.size() == count, scenario + " still awaits interrupt acknowledgement");
+                respond(id, Json::object());
+            }
+            if (!premature) {
+                advance();
+            }
+            terminal("successor", "completed");
+            const auto& status = events.status();
+            test.expect(status.started == prior.started + 2 && status.interrupted == prior.interrupted + (phase != "refused") &&
+                            status.completed == prior.completed + 1 + (phase == "refused") && status.uncertain == prior.uncertain &&
+                            status.dropped == prior.dropped && requests.size() == count + 2,
+                        scenario + " accounts for T and U once each without uncertainty or loss");
+            events.disable();
+        }
+    }
 
     const auto classifySample = fixture.classify;
     std::vector<int> checks;

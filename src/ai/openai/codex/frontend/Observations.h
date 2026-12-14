@@ -53,9 +53,7 @@ namespace ai::openai::codex::frontend {
         void changed(const agent::Observation* observation = nullptr);
         void authority();
         void disconnected();
-        bool busy() const;
         void lifecycle(const nlohmann::json& message);
-        void submitting(const nlohmann::json& message);
         struct Terminals {
             std::map<std::string, std::string> outcomes;
             std::size_t capacity = 0;
@@ -71,9 +69,8 @@ namespace ai::openai::codex::frontend {
         nlohmann::json tool(std::string name, nlohmann::json arguments) const;
         void receive(const nlohmann::json& result);
         void rearm();
-        void disposition();
+        void disposition(bool freshRead = false);
         void submit();
-        void defer();
         bool authorized() const;
 
         CodexBridge& sdk_;
@@ -86,6 +83,7 @@ namespace ai::openai::codex::frontend {
         Pending pending_ = Pending::None;
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
+        std::string lastTerminal_; // Most recent completion in this grant, including just before interrupt admission
         std::string eventTurn_;
         std::string eventConversation_;
         std::map<std::string, bool> turns_; // Live turn ID to interruption in progress

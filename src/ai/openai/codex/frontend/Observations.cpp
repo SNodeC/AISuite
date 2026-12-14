@@ -69,6 +69,10 @@ namespace ai::openai::codex::frontend {
                 held_.reset();
             }
             turns_.clear();
+            lastTerminal_.clear();
+            for (auto& [key, request] : sdk_.pending_) {
+                request.interrupt.clear();
+            }
             activityRevision_ = 0;
             threadActive_ = false;
             status_.state = disabled ? "disabled" : "suspended";
@@ -376,41 +380,49 @@ namespace ai::openai::codex::frontend {
         changed();
     }
 
-    void Observations::disposition() {
+    void Observations::disposition(bool freshRead) {
         if (authorized() && held_ && pending_ == Pending::None) {
-            if (busy()) {
-                defer();
+            bool busy = threadActive_ || !turns_.empty() || (!eventTurn_.empty() && eventConversation_ == status_.binding.conversation);
+            bool cancelling = std::ranges::any_of(turns_, [](const auto& turn) {
+                return turn.second;
+            });
+            for (const auto& [key, request] : sdk_.pending_) {
+                if (request.conversation == status_.binding.conversation) {
+                    busy = true;
+                    cancelling = cancelling || !request.interrupt.empty();
+                }
+            }
+            if (busy) {
+                if (status_.state != "deferred") {
+                    ++status_.deferred;
+                }
+                const auto reason = cancelling ? "cancelling" : "active turn";
+                if (status_.state != "deferred" || status_.reason != reason) {
+                    status_.state = "deferred";
+                    status_.reason = reason;
+                    changed();
+                }
+            } else if (freshRead) {
+                submit();
             } else {
-                // A fresh read also covers a turn submitted before this binding was enabled.
                 request<ThreadRead>({{"threadId", status_.binding.conversation}}, [this, revision = activityRevision_](const Json& result) {
                     const auto& thread = result.at("thread");
                     const auto& type = thread.at("status").at("type");
-                    if (thread.at("id") != status_.binding.conversation || (type != "idle" && type != "active")) {
+                    const bool fresh = revision == activityRevision_;
+                    if (thread.at("id") != status_.binding.conversation ||
+                        (fresh && (thread.value("archived", false) || (type != "idle" && type != "active")))) {
                         refuse("conversation unavailable");
                     } else if (!held_) {
                         rearm();
-                    } else if (busy() || (type == "active" && revision == activityRevision_)) {
-                        defer();
-                    } else if (type == "active") {
-                        disposition();
                     } else {
-                        submit();
+                        if (fresh) {
+                            threadActive_ = type == "active";
+                        }
+                        disposition(fresh);
                     }
                 });
             }
         }
-    }
-
-    void Observations::defer() {
-        if (status_.state != "deferred") {
-            ++status_.deferred;
-        }
-        status_.state = "deferred";
-        const bool cancelling = std::ranges::any_of(turns_, [](const auto& turn) {
-            return turn.second;
-        });
-        status_.reason = cancelling ? "cancelling" : "active turn";
-        changed();
     }
 
     void Observations::submit() {
@@ -444,29 +456,6 @@ namespace ai::openai::codex::frontend {
             invalidate(sdk_.connectionId() ? "provider disconnected" : "frontend disconnected");
         } else if (unresolved) {
             changed();
-        }
-    }
-
-    bool Observations::busy() const {
-        return threadActive_ || !turns_.empty() || std::ranges::any_of(sdk_.pending_, [this](const auto& entry) {
-                   return entry.second.conversation == status_.binding.conversation;
-               });
-    }
-
-    void Observations::submitting(const Json& message) {
-        const auto params = message.find("params");
-        if (authorized() && params != message.end() && params->is_object() &&
-            params->value("threadId", Json()) == status_.binding.conversation) {
-            const auto& method = message.at("method");
-            if (method == "turn/interrupt") {
-                const auto id = params->value("turnId", "");
-                // Only before the first lifecycle event can the interrupt itself identify an unobserved turn.
-                if (turns_.contains(id) || (turns_.empty() && activityRevision_ == 0)) {
-                    turns_[id] = true;
-                }
-            } else if (method == "thread/archive" || method == "thread/unsubscribe") {
-                invalidate("conversation closing");
-            }
         }
     }
 
@@ -546,16 +535,20 @@ namespace ai::openai::codex::frontend {
                     finished(status);
                     eventTurn_.clear();
                 }
-                const auto pending = std::ranges::find_if(sdk_.pending_, [&](const auto& entry) {
-                    return entry.second.terminals && thread == entry.second.conversation;
-                });
-                if (pending != sdk_.pending_.end()) {
-                    auto& early = *pending->second.terminals;
-                    if (early.outcomes.size() < early.capacity) {
-                        early.outcomes.emplace(id, status);
-                    } else if (!early.outcomes.contains(id)) {
-                        early.overflow = true;
+                Terminals* early = nullptr;
+                for (auto& [key, request] : sdk_.pending_) {
+                    if (thread == request.conversation) {
+                        if (request.terminals) {
+                            early = request.terminals.get();
+                        } else if (request.interrupt == id) {
+                            request.interrupt.clear();
+                        }
                     }
+                }
+                if (early && early->outcomes.size() < early->capacity) {
+                    early->outcomes.emplace(id, status);
+                } else if (early && !early->outcomes.contains(id)) {
+                    early->overflow = true;
                 }
             }
             if (authorized() && thread == status_.binding.conversation) {
@@ -576,10 +569,13 @@ namespace ai::openai::codex::frontend {
                     } else {
                         invalidate("conversation unavailable");
                     }
-                } else if (terminal && (turns_.erase(id) || turns_.empty())) {
-                    ++activityRevision_;
-                    threadActive_ = false;
-                    disposition();
+                } else if (terminal && id != lastTerminal_) {
+                    lastTerminal_ = id;
+                    if (turns_.erase(id) || turns_.empty()) {
+                        ++activityRevision_;
+                        threadActive_ = false;
+                        disposition();
+                    }
                 }
             }
             if (outcome) {
