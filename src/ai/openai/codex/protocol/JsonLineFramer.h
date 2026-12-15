@@ -31,7 +31,6 @@ namespace ai::openai::codex::protocol {
 
     private:
         bool fail(std::string message, const ErrorHandler& onError);
-        void compact();
 
         std::size_t maximumFrameBytes_;
         std::string buffer_;

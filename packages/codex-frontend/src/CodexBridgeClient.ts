@@ -62,7 +62,7 @@ export class CodexBridgeClient {
     private sender: Sender | undefined;
     private rawHandler: RawHandler | undefined;
     private bridgeEventHandler: BridgeEventHandler | undefined;
-    private pending = new Map<string, PendingHandler>();
+    private pending = new Map<string, PendingHandler | undefined>();
     private readonly serverRequestHandlers = new Map<string, MessageHandler>();
     private readonly serverNotificationHandlers = new Map<string, MessageHandler>();
     private connectionIdentity: string | undefined;
@@ -85,6 +85,9 @@ export class CodexBridgeClient {
             return false;
         }
         if (bridgeMessage.kind !== "appserver") {
+            if (bridgeMessage.kind === "bridge.connection" && this.connectionIdentity !== undefined) {
+                this.transportDisconnected("connection changed");
+            }
             this.updateBridgeState(bridgeMessage);
             this.invokeContained(this.bridgeEventHandler, bridgeMessage);
             return true;
@@ -92,19 +95,16 @@ export class CodexBridgeClient {
 
         if (!isObject(bridgeMessage.payload)) return false;
         const payload = bridgeMessage.payload;
-        this.invokeContained(this.rawHandler, "from-app-server", payload);
-
         const messageKind = classifyJsonRpc(payload);
         const id = jsonRpcIdKey(payload);
-        if (messageKind === "response" && id !== undefined) {
-            const handler = this.pending.get(id);
-            if (handler !== undefined) {
-                this.pending.delete(id);
-                this.invokeContained(
-                    handler,
-                    payload as unknown as JsonRpcResponse<unknown>,
-                );
-            }
+        const response = messageKind === "response" && id !== undefined;
+        const completion = response ? this.pending.get(id) : undefined;
+        if (response) {
+            this.pending.delete(id);
+        }
+        this.invokeContained(this.rawHandler, "from-app-server", payload);
+        if (response) {
+            this.invokeContained(completion, payload as unknown as JsonRpcResponse<unknown>);
             return true;
         }
 
@@ -152,12 +152,12 @@ export class CodexBridgeClient {
     }
 
     public transportDisconnected(reason: string): void {
-        this.failPending(reason, -32020);
         this.connectionIdentity = undefined;
         this.controllerIdentity = undefined;
         this.currentRole = undefined;
         this.currentProviderGeneration = 0;
         this.currentProviderReady = false;
+        this.failPending(reason, -32020);
     }
 
     public request<Method extends ClientRequestMethod>(
@@ -275,8 +275,11 @@ export class CodexBridgeClient {
         params: unknown,
         handler: PendingHandler | undefined,
     ): string {
-        const id = this.nextRequestId();
-        const key = JSON.stringify(id);
+        const prefix = this.connectionIdentity ?? "unconnected-frontend";
+        let id: string;
+        do {
+            id = `${prefix}-request-${this.nextRequestNumber++}`;
+        } while (this.pending.has(JSON.stringify(id)));
         const request: Record<string, unknown> = {jsonrpc: "2.0", id, method};
         if (params !== undefined) request.params = params;
 
@@ -294,16 +297,7 @@ export class CodexBridgeClient {
             return id;
         }
 
-        if (handler !== undefined) this.pending.set(key, handler);
-        else this.pending.set(key, () => undefined);
-        if (!this.sendAppServerMessage(request)) {
-            const failed = this.pending.get(key);
-            this.pending.delete(key);
-            this.invokeContained(
-                failed,
-                jsonRpcError(id, -32020, "frontend bridge transport rejected request"),
-            );
-        }
+        this.sendAppServerMessage(request, handler);
         return id;
     }
 
@@ -326,22 +320,32 @@ export class CodexBridgeClient {
             );
     }
 
-    private sendAppServerMessage(message: AppServerMessage): boolean {
-        if (
-            this.connectionIdentity === undefined
-            || this.sender === undefined
-            || !this.sender({kind: "appserver", payload: message})
-        ) {
-            return false;
+    private sendAppServerMessage(message: AppServerMessage, handler?: PendingHandler): boolean {
+        const request = classifyJsonRpc(message) === "request";
+        const key = jsonRpcIdKey(message);
+        const pending = this.pending;
+        if (request) {
+            if (key === undefined || pending.has(key)) {
+                return false;
+            }
+            pending.set(key, handler);
         }
-        this.invokeContained(this.rawHandler, "to-app-server", message);
-        return true;
+        const sent = this.sendBridgeCommand({kind: "appserver", payload: message});
+        if (sent) {
+            this.invokeContained(this.rawHandler, "to-app-server", message);
+        } else if (request && key !== undefined && this.pending === pending && pending.get(key) === handler && pending.delete(key)) {
+            this.invokeContained(handler, jsonRpcError(message.id as JsonRpcId, -32020, "frontend bridge transport rejected request"));
+        }
+        return sent;
     }
 
     private sendBridgeCommand(command: BridgeMessage): boolean {
-        return this.connectionIdentity !== undefined
-            && this.sender !== undefined
-            && this.sender(command);
+        try {
+            return this.connectionIdentity !== undefined && !!this.sender?.(command);
+        } catch (error) {
+            this.transportDisconnected("frontend sender failed, delivery unknown");
+            throw error;
+        }
     }
 
     private registerHandler(
@@ -383,17 +387,12 @@ export class CodexBridgeClient {
             return;
         }
         if (generation < this.currentProviderGeneration) return;
-        if (this.currentProviderGeneration !== 0 && generation > this.currentProviderGeneration) {
-            this.failPending("app-server provider generation changed", -32002);
-        }
+        const replaced = this.currentProviderGeneration !== 0 && generation > this.currentProviderGeneration;
         this.currentProviderGeneration = generation;
         const state = stringMember("state");
         this.currentProviderReady = state === "ready";
-        if (state === "disconnected") {
-            this.failPending(
-                stringMember("reason") || "app-server disconnected",
-                -32002,
-            );
+        if (replaced || state === "disconnected") {
+            this.failPending(replaced ? "app-server provider generation changed" : stringMember("reason") || "app-server disconnected", -32002);
         }
     }
 
@@ -401,20 +400,8 @@ export class CodexBridgeClient {
         const pending = this.pending;
         this.pending = new Map();
         for (const [key, handler] of pending) {
-            let id: JsonRpcId | null = null;
-            try {
-                const parsed: unknown = JSON.parse(key);
-                if (typeof parsed === "string" || typeof parsed === "number") id = parsed;
-            } catch {
-                // Invalid keys retain a null error id, matching the C++ proxy.
-            }
-            this.invokeContained(handler, jsonRpcError(id, code, reason));
+            this.invokeContained(handler, jsonRpcError(JSON.parse(key) as JsonRpcId, code, reason));
         }
-    }
-
-    private nextRequestId(): string {
-        const prefix = this.connectionIdentity ?? "unconnected-frontend";
-        return `${prefix}-request-${this.nextRequestNumber++}`;
     }
 
     private invokeContained<Arguments extends readonly unknown[]>(

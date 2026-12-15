@@ -115,6 +115,27 @@ int main(int argc, char** argv) {
     reply(message(std::string(500, 'x')));
     test.expect(events.status().accepted == 0, "oversize publication refused");
     events.disable();
+    {
+        const auto before = events.status().dropped;
+        auto policy = binding;
+        policy.policy = "context";
+        events.onChange([&](const auto&, const auto* received) {
+            if (received) {
+                events.disable();
+            }
+        });
+        events.enable(policy, source.reception());
+        ready();
+        reply(message("revoked"));
+        test.expect(events.status().dropped == before + 1 && events.status().state == "disabled",
+                    "an admitted context document withdrawn during presentation is dropped exactly once");
+        events.onChange([&](const auto&, const auto* observation) {
+            if (observation) {
+                displayed = *observation;
+                presented += observation->content;
+            }
+        });
+    }
     binding.policy = "context";
     events.enable(binding, source.reception());
     ready();
@@ -349,6 +370,28 @@ int main(int argc, char** argv) {
     const auto respond = [&](Json id, const Json& result) {
         sdk.receive({{"kind", "appserver"}, {"payload", {{"id", id}, {"result", result}}}});
     };
+    {
+        codex::frontend::CodexBridge other(send);
+        other.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 1));
+        other.receive(protocol::providerEvent("ready", 1, 2));
+        other.onRawJson([&](auto direction, const Json& payload) {
+            if (direction == protocol::AppServerDirection::FromAppServer && payload.at("id") == 41) {
+                other.receive(protocol::providerEvent("ready", 2, 3));
+            }
+        });
+        const auto answer = [&](const Json& result) {
+            const Json id = requests.back().at("id");
+            other.receive({{"kind", "appserver"}, {"payload", {{"id", id}, {"result", result}}}});
+        };
+        test.expect(other.sendRawJson(ordinary), "ordinary turn admitted before raw observer changes generation");
+        answer({{"turn", {{"id", "obsolete"}}}});
+        other.observations().enable(binding, fixture);
+        answer({{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}});
+        answer({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+        answer(sample("independent"));
+        test.expect(requests.back().at("method") == "thread/read",
+                    "a raw callback cannot restore live-turn evidence from the replaced provider");
+    }
     events.enable(binding, fixture);
     const auto resolving = requests.back().at("id");
     test.expect(sdk.sendRawJson(ordinary) && !sdk.sendRawJson(ordinary), "one admission per ordinary raw ID");
@@ -416,7 +459,14 @@ int main(int argc, char** argv) {
         sent = sdk.releaseController();
     } catch (...) {
     }
-    test.expect(sent && !events.status().active(), "presentation failure cannot suppress release");
+    test.expect(sent && events.status().active(), "admission does not confirm release");
+    sdk.receive(protocol::diagnosticEvent("controller-release-rejected", "answer first", "me", 6, {}));
+    test.expect(events.status().active() && sdk.isController(), "denial preserves the current grant");
+    test.expect(sdk.transferController("other") && events.status().active(), "transfer also requires confirmation");
+    sdk.receive(protocol::controllerEvent("other", 7));
+    test.expect(!events.status().active() && !sdk.isController(), "presentation failure cannot suppress confirmed release");
+    sdk.receive(protocol::controllerEvent("me", 8));
+    test.expect(!events.status().active(), "reacquisition never rearms the retired grant");
     events.onChange({});
     reply(sample("release-late"));
     armFixture();

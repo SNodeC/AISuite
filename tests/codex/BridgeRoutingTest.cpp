@@ -20,6 +20,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -163,6 +164,20 @@ namespace {
         provider.acceptWrites = false;
         router.receiveFromFrontend(connection, refused);
         test.expect(diagnostic(peer.messages.back(), -32005), "a rejected upstream response write also stays diagnostic");
+        test.expect(peer.messages.back().at("details").value("requestId", Json{}) == id, "the owner can identify the rejected answer");
+        const auto attempts = provider.messages.size();
+        bool observed = false;
+        router.onRawJson([&](auto direction, const Json&) {
+            if (!observed && direction == codex::protocol::AppServerDirection::ToAppServer) {
+                observed = true;
+                router.receiveFromFrontend(connection, refused);
+            }
+        });
+        provider.acceptWrites = true;
+        router.receiveFromFrontend(connection, refused);
+        router.receiveFromFrontend(connection, refused);
+        test.expect(observed && provider.messages.size() == attempts + 1 && diagnostic(peer.messages.back(), -32004),
+                    "only an explicit retry of the refused response is admitted once");
         router.receiveFromFrontend(connection, envelope({{"id", id}, {"result", true}}));
         test.expect(diagnostic(peer.messages.back(), -32600), "a response missing its protocol version stays diagnostic");
         router.receiveFromFrontend(connection, envelope({{"jsonrpc", "2.0"}, {"id", id}, {"method", "thread/list"}, {"result", true}}));
@@ -475,6 +490,74 @@ namespace {
 
 int main() {
     tests::codex::TestHarness test;
+    {
+        using Approval = ai::openai::codex::generated::server_requests::CommandExecutionRequestApproval;
+        const nlohmann::json request{{"id", 72}, {"method", Approval::method}, {"params", nlohmann::json::object()}};
+        const nlohmann::json answer{{"id", 72}, {"result", {{"decision", "decline"}}}};
+        Provider endpoint;
+        bridge::CodexBridge session;
+        session.setAppServer(&endpoint);
+        session.appServerConnected();
+        session.onServerRequest<Approval>([&](const auto&) {
+            test.expect(session.sendRawJson(answer), "a local answer reaches the provider");
+            throw std::runtime_error("after answer");
+        });
+        session.receiveFromAppServer(request);
+        test.expect(endpoint.messages.size() == 1 && endpoint.messages.front() == answer,
+                    "an exception after answering cannot send a second response");
+        endpoint.messages.clear();
+        session.onServerRequest<Approval>([&](const auto&) {
+            session.appServerDisconnected("replacing provider");
+            session.appServerConnected();
+            session.onServerRequest<Approval>([](const auto&) {
+            });
+            session.receiveFromAppServer(request);
+            throw std::runtime_error("previous provider");
+        });
+        session.receiveFromAppServer(request);
+        test.expect(endpoint.messages.empty(), "an old callback failure cannot refuse the replacement's unanswered request");
+        test.expect(session.sendRawJson(answer), "the new owner can still answer the repeated provider ID");
+        endpoint.messages.clear();
+        session.setAppServerReady();
+        endpoint.acceptWrites = false;
+        session.onServerRequest<Approval>([](const auto&) {
+            throw std::runtime_error("before answer");
+        });
+        session.receiveFromAppServer(request);
+        test.expect(!session.appServerReady() && endpoint.messages.size() == 1 && endpoint.messages.front().contains("error"),
+                    "refusal failure after a local exception retires the provider once");
+        endpoint.acceptWrites = true;
+        endpoint.messages.clear();
+        session.appServerConnected();
+        session.onServerRequest<Approval>([](const auto&) {
+        });
+        session.onRawJson([&](auto direction, const auto&) {
+            if (direction == ai::openai::codex::protocol::AppServerDirection::FromAppServer) {
+                session.appServerDisconnected("raw handler replaced provider");
+                session.appServerConnected();
+            }
+        });
+        session.receiveFromAppServer(request);
+        test.expect(!session.sendRawJson(answer) && endpoint.messages.empty(), "retired ingress cannot claim an ID on the next provider");
+    }
+    {
+        Provider endpoint;
+        Frontend owner("lost"), watcher("survivor");
+        bridge::CodexBridge session;
+        session.setAppServer(&endpoint);
+        session.appServerConnected();
+        session.setAppServerReady();
+        const auto id = session.registerFrontend(owner);
+        session.registerFrontend(watcher);
+        session.receiveFromAppServer({{"id", 71}, {"method", "item/commandExecution/requestApproval"}});
+        endpoint.acceptWrites = false;
+        session.unregisterFrontend(id);
+        const auto lost = std::ranges::count_if(watcher.messages, [](const auto& event) {
+            return event.value("kind", "") == "bridge.provider" && event.value("state", "") == "disconnected";
+        });
+        test.expect(!session.appServerReady() && !session.controllerConnectionId() && lost == 1 && endpoint.messages.size() == 1,
+                    "a refused disconnect error retires the affected provider session once without replay");
+    }
     protocolRouting(test);
     requestLifecycleRouting(test);
     responseDirection(test);
@@ -544,6 +627,15 @@ int main() {
     test.expect(first.lastPayload() != nullptr && first.lastPayload()->at("id") == "approval-1" &&
                     second.lastPayload()->at("method") == "item/started",
                 "server request is delivered only to the active controller");
+    for (const std::string action : {"release", "transfer"}) {
+        const auto count = provider.messages.size();
+        router.receiveFromFrontend(firstId, {{"kind", "bridge.controller"}, {"action", action}, {"targetConnectionId", secondId}});
+        const auto& rejected = first.messages.back();
+        test.expect(router.controllerConnectionId() == firstId && provider.messages.size() == count &&
+                        rejected.value("code", "") == "controller-" + action + "-rejected" &&
+                        rejected.value("message", "").find("answer") != std::string::npos,
+                    "an unanswered interaction rejects " + action + " without answering or disarming");
+    }
     router.receiveFromFrontend(secondId, envelope({{"jsonrpc", "2.0"}, {"id", "approval-1"}, {"result", {}}}));
     test.expect(provider.messages.back().at("id") != "approval-1" || !provider.messages.back().contains("result"),
                 "an observer cannot answer the controller-owned server request");

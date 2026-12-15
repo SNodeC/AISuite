@@ -12,6 +12,7 @@
 #include "utils/Timeval.h"
 
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -65,7 +66,6 @@ namespace ai::openai::codex::provider {
 
     StdioAppServer::~StdioAppServer() {
         stop();
-        detachCallbacks();
         bridge_.setAppServer(nullptr);
     }
 
@@ -155,31 +155,35 @@ namespace ai::openai::codex::provider {
         stderrReader_ = stderrPipe.releaseReadAsSink(core::pipe::PipeSink::DEFAULT_MAX_BYTES_PER_EVENT, utils::Timeval({0, 0}));
         if (stdinWriter_ == nullptr || stdoutReader_ == nullptr || stderrReader_ == nullptr) {
             std::cerr << "codex-bridge: unable to attach app-server pipe receivers\n";
-            transitionToStopped("unable to attach app-server pipe receivers", false, true);
+            transitionToStopped("unable to attach app-server pipe receivers");
             return false;
         }
 
-        stdinWriter_->setOnError([this](int error) {
+        stdinWriter_->setOnClosed([this] {
             stdinWriter_ = nullptr;
-            transportClosed(std::string("stdin error: ") + std::strerror(error));
-        });
-        stdinWriter_->setOnClosed([this]() {
-            stdinWriter_ = nullptr;
-            transportClosed("app-server stdin closed");
+            if (childObserver_ && !childObserver_->isSuspended()) {
+                childObserver_->drain();
+            }
         });
         stdoutReader_->setOnData([this](const char* data, std::size_t length) {
             receiveStdout(data, length);
+            if (childObserver_ && childObserver_->isSuspended()) {
+                childObserver_->drain();
+            }
         });
-        stdoutReader_->setOnEof([this]() {
-            stdoutReader_ = nullptr;
-            transportClosed("app-server stdout EOF");
+        stdoutReader_->setOnError([](int error) {
+            std::clog << "codex-bridge: stdout error: " << std::strerror(error) << '\n';
         });
-        stdoutReader_->setOnError([this](int error) {
+        stdoutReader_->setOnClosed([this] {
             stdoutReader_ = nullptr;
-            transportClosed(std::string("stdout error: ") + std::strerror(error));
-        });
-        stdoutReader_->setOnClosed([this]() {
-            stdoutReader_ = nullptr;
+            if (childObserver_ && childObserver_->isSuspended()) {
+                childExitReady(childObserver_);
+            } else if (childObserver_) {
+                childObserver_->drain();
+                if (stdinWriter_) {
+                    stdinWriter_->close();
+                }
+            }
         });
         stderrReader_->setOnData([this](const char* data, std::size_t length) {
             receiveStderr(data, length);
@@ -190,7 +194,7 @@ namespace ai::openai::codex::provider {
 
         if (!observeChild()) {
             std::cerr << "codex-bridge: unable to observe app-server process with pidfd\n";
-            transitionToStopped("unable to observe app-server process", false, true);
+            transitionToStopped("unable to observe app-server process");
             return false;
         }
         connected_ = true;
@@ -200,33 +204,31 @@ namespace ai::openai::codex::provider {
     }
 
     void StdioAppServer::stop() {
-        if (stopping_) {
-            return;
+        if (!stopping_) {
+            stopping_ = true;
+            transitionToStopped("app-server stopped");
         }
-        stopping_ = true;
-        transitionToStopped("app-server stopped", connected_, true);
     }
 
     bool StdioAppServer::send(const nlohmann::json& message) {
-        if (!connected_ || stdinWriter_ == nullptr) {
-            return false;
-        }
-        try {
-            const std::string frame = protocol::JsonLineFramer::encode(message, options_.maximumFrameBytes);
-            if (!stdinWriter_->send(frame)) {
-                std::clog << "codex-bridge: app-server stdin rejected frame bytes=" << frame.size()
-                          << " queued=" << stdinWriter_->getQueuedBytes() << '\n';
-                return false;
+        bool admitted = false;
+        if (isConnected()) {
+            try {
+                const auto frame = protocol::JsonLineFramer::encode(message, options_.maximumFrameBytes);
+                admitted = stdinWriter_->send(frame);
+                if (!admitted) {
+                    std::clog << "codex-bridge: app-server stdin rejected frame bytes=" << frame.size()
+                              << " queued=" << stdinWriter_->getQueuedBytes() << '\n';
+                }
+            } catch (const std::exception& exception) {
+                std::clog << "codex-bridge: app-server frame rejected reason=" << exception.what() << '\n';
             }
-            return true;
-        } catch (const std::exception& exception) {
-            std::clog << "codex-bridge: app-server frame rejected reason=" << exception.what() << '\n';
-            return false;
         }
+        return admitted;
     }
 
     bool StdioAppServer::isConnected() const noexcept {
-        return connected_;
+        return connected_ && stdinWriter_ && stdoutReader_ && childObserver_ && !childObserver_->isSuspended();
     }
 
     pid_t StdioAppServer::pid() const noexcept {
@@ -273,24 +275,24 @@ namespace ai::openai::codex::provider {
     }
 
     void StdioAppServer::transportClosed(std::string reason) {
-        if (!connected_) {
-            return;
-        }
         std::clog << "codex-bridge: app-server transport closed reason=" << reason << '\n';
-        transitionToStopped(std::move(reason), true, true);
+        if (stdoutReader_) {
+            stdoutReader_->close();
+        }
     }
 
-    void StdioAppServer::transitionToStopped(std::string reason,
-                                             bool notifyBridge,
-                                             bool terminateChild) {
-        const bool wasConnected = std::exchange(connected_, false);
-        detachChildObserver();
-        detachCallbacks();
-        if (terminateChild && childPid_ > 0) {
-            ChildExitObserver::terminateAndReap(childPid_);
-            childPid_ = -1;
+    void StdioAppServer::transitionToStopped(std::string reason) {
+        if (auto* observer = std::exchange(childObserver_, nullptr)) {
+            observer->detach();
         }
-        if (notifyBridge && wasConnected) {
+        detachCallbacks();
+        if (childPid_ > 0) {
+            if (!connected_) {
+                static_cast<void>(::kill(-childPid_, SIGKILL));
+            }
+            ChildExitObserver::terminateAndReap(std::exchange(childPid_, -1));
+        }
+        if (std::exchange(connected_, false)) {
             bridge_.appServerDisconnected(reason);
         }
     }
@@ -299,87 +301,56 @@ namespace ai::openai::codex::provider {
         childObserver_ = ChildExitObserver::observe(
             childPid_,
             [this](ChildExitObserver* observer) {
+                // Retire the group upon leader exit or expired pipe-close grace.
+                // The reserved pid and stdout sink remain valid until the drain completes.
+                if (observer->isEnabled()) {
+                    static_cast<void>(::kill(-childPid_, SIGKILL));
+                }
                 childExitReady(observer);
             },
-            [this](ChildExitObserver* observer) {
-                childObserverClosed(observer);
+            [this](ChildExitObserver*) {
+                childObserver_ = nullptr;
             });
-        if (childObserver_ != nullptr) {
-            std::clog << "codex-bridge: observing app-server process with pidfd\n";
-            return true;
-        }
-        return false;
+        return childObserver_ != nullptr;
     }
 
     void StdioAppServer::childExitReady(ChildExitObserver* observer) {
-        if (childObserver_ != observer) {
-            return;
-        }
-        childObserver_ = nullptr;
-        if (childPid_ <= 0) {
-            return;
-        }
-        int status = 0;
-        pid_t waited = -1;
-        do {
-            waited = ::waitpid(childPid_, &status, 0);
-        } while (waited < 0 && errno == EINTR);
-        if (waited != childPid_) {
-            std::clog << "codex-bridge: unable to reap exited app-server process\n";
-            return;
-        }
-
-        const int exitStatus = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : status;
-        childPid_ = -1;
-        const bool wasConnected = connected_;
-        connected_ = false;
-        detachCallbacks();
-        if (wasConnected) {
-            bridge_.appServerDisconnected("app-server process exited");
-        }
-        std::clog << "codex-bridge: app-server process exited status=" << exitStatus << '\n';
-        if (!stopping_ && options_.onExit) {
-            try {
-                options_.onExit(exitStatus);
-            } catch (...) {
-                std::clog << "codex-bridge: app-server exit callback failed\n";
+        if (observer->isSuspended() && (!stdoutReader_ || !observer->isEnabled())) {
+            if (stdoutFramer_.bufferedBytes()) {
+                std::clog << "codex-bridge: incomplete final app-server frame\n";
             }
-        }
-    }
-
-    void StdioAppServer::childObserverClosed(ChildExitObserver* observer) noexcept {
-        if (childObserver_ == observer) {
-            childObserver_ = nullptr;
-        }
-    }
-
-    void StdioAppServer::detachChildObserver() noexcept {
-        if (childObserver_ != nullptr) {
-            ChildExitObserver* const observer = std::exchange(childObserver_, nullptr);
-            observer->detach();
+            int status = 0;
+            pid_t waited = -1;
+            do {
+                waited = ::waitpid(childPid_, &status, WNOHANG);
+            } while (waited < 0 && errno == EINTR);
+            const int result = waited != childPid_ ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            childPid_ = -1;
+            std::clog << "codex-bridge: app-server process exited status=" << result << '\n';
+            transitionToStopped(stdoutReader_ ? "app-server stdout drain timed out; delivery unknown" : "app-server process exited");
+            if (!stopping_ && options_.onExit) {
+                try {
+                    options_.onExit(result);
+                } catch (...) {
+                    std::clog << "codex-bridge: app-server exit callback failed\n";
+                }
+            }
         }
     }
 
     void StdioAppServer::detachCallbacks() {
         if (stdinWriter_ != nullptr) {
-            stdinWriter_->setOnError({});
             stdinWriter_->setOnClosed({});
             stdinWriter_->close();
             stdinWriter_ = nullptr;
         }
-        if (stdoutReader_ != nullptr) {
-            stdoutReader_->setOnData({});
-            stdoutReader_->setOnEof({});
-            stdoutReader_->setOnError({});
-            stdoutReader_->setOnClosed({});
-            stdoutReader_->close();
-            stdoutReader_ = nullptr;
-        }
-        if (stderrReader_ != nullptr) {
-            stderrReader_->setOnData({});
-            stderrReader_->setOnClosed({});
-            stderrReader_->close();
-            stderrReader_ = nullptr;
+        for (auto** reader : {&stdoutReader_, &stderrReader_}) {
+            if (auto* sink = std::exchange(*reader, nullptr)) {
+                sink->setOnData({});
+                sink->setOnError({});
+                sink->setOnClosed({});
+                sink->close();
+            }
         }
     }
 

@@ -144,6 +144,7 @@ namespace {
         std::size_t rawOutbound = 0;
         std::size_t rawInbound = 0;
         std::size_t peerRequests = 0;
+        bool dropInitialize = false;
         bool providerConnected = false;
         bool providerDisconnected = false;
         bool responseReceived = false;
@@ -181,29 +182,38 @@ namespace {
                 const nlohmann::json request = nlohmann::json::parse(message_);
                 tests::codex::traceCommunication(
                     transportName(scenario_.transport), "fake-app-server", "bridge-to-provider", "websocket-request", request);
-                if (!request.contains("id") || request.value("method", std::string{}) != "thread/list") {
-                    scenario_.fail(std::string(transportName(scenario_.transport)) + " received an unexpected provider request");
-                    return;
-                }
-                ++scenario_.peerRequests;
-                const nlohmann::json response{{"jsonrpc", "2.0"},
-                                              {"id", request.at("id")},
-                                              {"result",
-                                               {{"data", nlohmann::json::array()},
-                                                {"nextCursor", "provider-websocket-response"},
-                                                {"wire", std::string(transportName(scenario_.transport))}}}};
-                tests::codex::traceCommunication(
-                    transportName(scenario_.transport), "fake-app-server", "provider-to-bridge", "websocket-response", response);
-                sendMessage(response.dump());
+                const auto method = request.value("method", std::string{});
+                if (method == "initialize" && scenario_.dropInitialize) {
+                    scenario_.dropInitialize = false;
+                    sendClose();
+                } else if (method == "initialize" && request.contains("id")) {
+                    sendMessage(nlohmann::json{{"id", request.at("id")}, {"result", {{"userAgent", "websocket-test"}}}}.dump());
+                } else if (method == "thread/list" && request.contains("id")) {
+                    ++scenario_.peerRequests;
+                    const nlohmann::json response{{"jsonrpc", "2.0"},
+                                                  {"id", request.at("id")},
+                                                  {"result",
+                                                   {{"data", nlohmann::json::array()},
+                                                    {"nextCursor", "provider-websocket-response"},
+                                                    {"wire", std::string(transportName(scenario_.transport))}}}};
+                    tests::codex::traceCommunication(
+                        transportName(scenario_.transport), "fake-app-server", "provider-to-bridge", "websocket-response", response);
+                    sendMessage(response.dump());
 
-                const nlohmann::json notification{
-                    {"jsonrpc", "2.0"},
-                    {"method", "thread/name/updated"},
-                    {"params",
-                     {{"threadId", "provider-websocket-thread"}, {"threadName", std::string(transportName(scenario_.transport))}}}};
-                tests::codex::traceCommunication(
-                    transportName(scenario_.transport), "fake-app-server", "provider-to-bridge", "websocket-notification", notification);
-                sendMessage(notification.dump());
+                    const nlohmann::json notification{
+                        {"jsonrpc", "2.0"},
+                        {"method", "thread/name/updated"},
+                        {"params",
+                         {{"threadId", "provider-websocket-thread"}, {"threadName", std::string(transportName(scenario_.transport))}}}};
+                    tests::codex::traceCommunication(transportName(scenario_.transport),
+                                                     "fake-app-server",
+                                                     "provider-to-bridge",
+                                                     "websocket-notification",
+                                                     notification);
+                    sendMessage(notification.dump());
+                } else if (method != "initialized" || request.contains("id")) {
+                    scenario_.fail(std::string(transportName(scenario_.transport)) + " received an unexpected provider request");
+                }
             } catch (const nlohmann::json::exception& exception) {
                 scenario_.fail(std::string(transportName(scenario_.transport)) + " JSON failure: " + exception.what());
             }
@@ -355,6 +365,24 @@ namespace {
         });
     }
 
+    int serve(char* argv[], tests::codex::TestHarness& test, const std::string& path) {
+        core::SNodeC::init(1, argv);
+        Scenario scenario(test, Transport::Unix);
+        scenario.dropInitialize = path.ends_with("retry.sock");
+        express::legacy::un::WebApp webApp("codex-provider-websocket-server");
+        webApp.getConfig()->Instance::forceUnrequired();
+        configureWebSocketPolicy(webApp.getConfig());
+        configureFakeAppServer(webApp, scenario);
+        webApp.listen(path, [&scenario](const net::un::SocketAddress&, core::socket::State state) {
+            if (state == core::socket::State::OK) {
+                std::cout << "ready\n" << std::flush;
+            } else {
+                scenario.fail(state.what());
+            }
+        });
+        return core::SNodeC::start();
+    }
+
     template <typename WebApp, typename HttpClient, typename StartTransport>
     int runLoopback(char* argv[], tests::codex::TestHarness& test, Transport transport, StartTransport startTransport) {
         core::SNodeC::init(1, argv);
@@ -435,32 +463,34 @@ int main(int argc, char* argv[]) {
             const std::string path = argv[2];
             static_cast<void>(::unlink(path.c_str()));
             const int result =
-                runLoopback<express::legacy::un::WebApp, provider::WebSocketHttpClient<net::un::stream::legacy::SocketClient>>(
-                    argv, test, *transport, [path](auto& webApp, auto& httpClient, Scenario& scenario) {
-                        webApp.listen(path, [&httpClient, &scenario, path](const net::un::SocketAddress&, core::socket::State state) {
-                            tests::codex::traceCommunication(transportName(scenario.transport),
-                                                              "provider-listener",
-                                                              "lifecycle",
-                                                              "listen-result",
-                                                              {{"path", path}, {"state", state.what()}});
-                            if (state != core::socket::State::OK) {
-                                scenario.fail(std::string(transportName(scenario.transport)) + " listener failed: " + state.what());
-                                return;
-                            }
-                            scenario.clientFlow =
-                                httpClient.connect(path, [&scenario](const net::un::SocketAddress&, core::socket::State connectState) {
-                                    tests::codex::traceCommunication(transportName(scenario.transport),
-                                                                     "provider-http-client",
-                                                                     "lifecycle",
-                                                                     "connect-result",
-                                                                     {{"state", connectState.what()}});
-                                    if (connectState != core::socket::State::OK) {
-                                        scenario.fail(std::string(transportName(scenario.transport)) +
-                                                      " connector failed: " + connectState.what());
-                                    }
-                                });
-                        });
-                    });
+                argc == 4 && std::string_view(argv[3]) == "--serve"
+                    ? serve(argv, test, path)
+                    : runLoopback<express::legacy::un::WebApp, provider::WebSocketHttpClient<net::un::stream::legacy::SocketClient>>(
+                          argv, test, *transport, [path](auto& webApp, auto& httpClient, Scenario& scenario) {
+                              webApp.listen(path, [&httpClient, &scenario, path](const net::un::SocketAddress&, core::socket::State state) {
+                                  tests::codex::traceCommunication(transportName(scenario.transport),
+                                                                   "provider-listener",
+                                                                   "lifecycle",
+                                                                   "listen-result",
+                                                                   {{"path", path}, {"state", state.what()}});
+                                  if (state != core::socket::State::OK) {
+                                      scenario.fail(std::string(transportName(scenario.transport)) + " listener failed: " + state.what());
+                                      return;
+                                  }
+                                  scenario.clientFlow = httpClient.connect(
+                                      path, [&scenario](const net::un::SocketAddress&, core::socket::State connectState) {
+                                          tests::codex::traceCommunication(transportName(scenario.transport),
+                                                                           "provider-http-client",
+                                                                           "lifecycle",
+                                                                           "connect-result",
+                                                                           {{"state", connectState.what()}});
+                                          if (connectState != core::socket::State::OK) {
+                                              scenario.fail(std::string(transportName(scenario.transport)) +
+                                                            " connector failed: " + connectState.what());
+                                          }
+                                      });
+                              });
+                          });
             static_cast<void>(::unlink(path.c_str()));
             return result;
         }

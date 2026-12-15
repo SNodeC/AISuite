@@ -20,12 +20,14 @@ namespace ai::openai::codex::provider {
         static void terminateAndReap(pid_t pid) noexcept;
 
         void detach() noexcept;
+        void drain();
 
     private:
         ChildExitObserver(int pidfd, Callback onExit, Callback onClosed);
         ~ChildExitObserver() override;
 
         void readEvent() override;
+        void readTimeout() override;
         void unobservedEvent() override;
         void shutdownEvent(const core::ShutdownContext& context) override;
 

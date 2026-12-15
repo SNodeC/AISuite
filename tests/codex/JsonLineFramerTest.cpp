@@ -49,7 +49,7 @@ int main() {
     bool callbackThrew = false;
     try {
         callbackBoundary.consume(
-            "{\"valid\":true}\n",
+            "{\"valid\":true}\n{\"tail\":2}\n",
             [](nlohmann::json) {
                 throw nlohmann::json::type_error::create(
                     302, "application callback failure", nullptr);
@@ -62,6 +62,17 @@ int main() {
                 "application JSON exceptions propagate without poisoning framing");
     test.expect(callbackBoundary.consume("{}\n", onMessage, onError),
                 "framing remains usable after an application callback failure");
+
+    test.expect(messages.size() == 4 && messages[2].value("tail", 0) == 2, "unsent tail survives callback failure");
+    fragmented.reset();
+    for (const auto byte : std::string("\"abc\"\n{}\r\n")) {
+        test.expect(fragmented.consume(std::string_view(&byte, 1), onMessage, onError), "one-byte fragments decode");
+    }
+    test.expect(messages.size() == 6 && messages[4] == "abc" && messages[5].empty(), "reset and next frame retain order");
+    test.expect(!fragmented.consume(std::string(65, ' '), onMessage, onError), "unterminated oversized frame rejected");
+    fragmented.reset();
+    test.expect(fragmented.consume("[]\n", onMessage, onError), "reset after terminal framing error");
+    errors.clear();
 
     protocol::JsonLineFramer invalid(64);
     test.expect(!invalid.consume("{not-json}\n", onMessage, onError), "invalid JSON is rejected");

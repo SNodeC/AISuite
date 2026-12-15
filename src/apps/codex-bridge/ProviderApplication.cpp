@@ -46,10 +46,19 @@ namespace apps::codex_bridge {
         virtual ~Runtime() = default;
         virtual bool start() = 0;
         virtual void stop() noexcept = 0;
-        virtual pid_t appServerPid() const noexcept = 0;
-        virtual bool failed() const noexcept {
-            return false;
+        virtual bool connected() const noexcept = 0;
+        bool failed() const noexcept {
+            return failed_;
         }
+        void fail() noexcept {
+            if (core::SNodeC::state() == core::State::RUNNING) {
+                failed_ = true;
+                core::SNodeC::stop();
+            }
+        }
+
+    private:
+        bool failed_ = false;
     };
 
     namespace {
@@ -57,7 +66,7 @@ namespace apps::codex_bridge {
         class StdioRuntime final : public ProviderApplication::Runtime {
         public:
             StdioRuntime(codex::bridge::CodexBridge& bridge, codex::provider::StdioAppServerOptions configuration)
-                : endpoint_(bridge, options(std::move(configuration))) {
+                : endpoint_(bridge, std::move(configuration)) {
             }
 
             bool start() override {
@@ -68,19 +77,11 @@ namespace apps::codex_bridge {
                 endpoint_.stop();
             }
 
-            pid_t appServerPid() const noexcept override {
-                return endpoint_.pid();
+            bool connected() const noexcept override {
+                return endpoint_.isConnected();
             }
 
         private:
-            static codex::provider::StdioAppServerOptions options(codex::provider::StdioAppServerOptions result) {
-                result.onExit = [](int status) {
-                    std::cerr << "codex-bridge: app-server process terminated status=" << status << '\n';
-                    core::SNodeC::stop();
-                };
-                return result;
-            }
-
             codex::provider::StdioAppServer endpoint_;
         };
 
@@ -111,13 +112,12 @@ namespace apps::codex_bridge {
                         if (!runtime_->start())
                             throw std::runtime_error("app-server startup failed");
                     } catch (const std::exception& e) {
-                        failed_ = true;
                         std::cerr << "codex-bridge: " << e.what() << '\n';
+                        fail();
                         stop();
-                        core::SNodeC::stop();
                     }
                 });
-                return !failed_;
+                return !failed();
             }
             void stop() noexcept override {
                 stopped_ = true;
@@ -125,11 +125,8 @@ namespace apps::codex_bridge {
                 if (runtime_)
                     runtime_->stop();
             }
-            pid_t appServerPid() const noexcept override {
-                return runtime_ ? runtime_->appServerPid() : -1;
-            }
-            bool failed() const noexcept override {
-                return failed_;
+            bool connected() const noexcept override {
+                return runtime_ && runtime_->connected();
             }
 
         private:
@@ -162,7 +159,6 @@ namespace apps::codex_bridge {
             codex::model::ProviderProfile profile_;
             codex::model::ResponsesService service_;
             std::unique_ptr<StdioRuntime> runtime_;
-            bool failed_ = false;
             bool stopped_ = false;
         };
 #endif
@@ -181,13 +177,14 @@ namespace apps::codex_bridge {
             }
 
             void stop() noexcept final {
-                if (flow_)
+                if (flow_ && core::SNodeC::state() != core::State::RUNNING) {
                     static_cast<void>(flow_->terminateFlow());
+                }
                 endpoint_.stop();
             }
 
-            pid_t appServerPid() const noexcept final {
-                return -1;
+            bool connected() const noexcept final {
+                return endpoint_.isConnected();
             }
 
         protected:
@@ -320,16 +317,18 @@ namespace apps::codex_bridge {
 
     ProviderApplication::ProviderApplication(codex::bridge::CodexBridge& bridge, const Configuration& configuration)
         : bridge_(bridge) {
+        const auto transport = configuration.appServerTransport();
         if (configuration.selection().provider != "openai") {
 #if defined(AISUITE_MODEL_PROVIDERS)
-            if (configuration.appServerTransport() != AppServerTransport::Stdio)
+            if (transport != AppServerTransport::Stdio) {
                 throw std::invalid_argument("AISuite model providers require the owned stdio app-server runtime");
+            }
             runtime_ = std::make_unique<ModelRuntime>(bridge, configuration);
 #else
             throw std::invalid_argument("Anthropic provider support is disabled in this build");
 #endif
-        } else
-            switch (configuration.appServerTransport()) {
+        } else {
+            switch (transport) {
                 case AppServerTransport::Stdio:
                     runtime_ = std::make_unique<StdioRuntime>(bridge, configuration.stdioAppServerOptions());
                     break;
@@ -350,8 +349,16 @@ namespace apps::codex_bridge {
                     throw std::runtime_error("selected app-server transport requires SNode.C WebSocket client support");
 #endif
             }
-        bridge_.onProviderLifecycle([this](bool connected) {
-            providerLifecycleChanged(connected);
+        }
+        bridge_.onProviderLifecycle([this, transport](bool connected) {
+            if (connected) {
+                initialize();
+            } else if (transport == AppServerTransport::Stdio) {
+                runtime_->fail();
+            } else if (runtime_->connected()) {
+                // A failed terminal response retires the WebSocket while preserving the external service and reconnect policy.
+                runtime_->stop();
+            }
         });
     }
 
@@ -360,12 +367,15 @@ namespace apps::codex_bridge {
         stop();
     }
 
-    bool ProviderApplication::startupFailed() const noexcept {
+    bool ProviderApplication::failed() const noexcept {
         return runtime_ && runtime_->failed();
     }
 
-    bool ProviderApplication::start() {
-        return runtime_->start();
+    void ProviderApplication::start() {
+        if (!runtime_->start()) {
+            std::cerr << "codex-bridge: app-server startup failed\n";
+            runtime_->fail();
+        }
     }
 
     void ProviderApplication::stop() noexcept {
@@ -374,32 +384,25 @@ namespace apps::codex_bridge {
         }
     }
 
-    pid_t ProviderApplication::appServerPid() const noexcept {
-        return runtime_ ? runtime_->appServerPid() : -1;
-    }
-
-    void ProviderApplication::providerLifecycleChanged(bool connected) {
-        if (!connected) {
-            return;
-        }
+    void ProviderApplication::initialize() {
         using Initialize = codex::generated::client_requests::Initialize;
         Initialize::Params parameters({
             {"clientInfo", {{"name", "codex_bridge"}, {"title", "Codex Bridge"}, {"version", "0.6.0"}}},
             {"capabilities", {{"experimentalApi", true}, {"requestAttestation", false}}},
         });
-        bridge_.initialize(parameters, [this](Initialize::Response& response) {
-            if (!response) {
+        bridge_.initialize(parameters, [this, generation = bridge_.providerGeneration()](Initialize::Response& response) {
+            if (generation != bridge_.providerGeneration() || !runtime_->connected()) {
+                // Transport loss retires this handshake. The owning lifecycle handles reconnect or shutdown.
+            } else if (!response) {
                 std::cerr << "codex-bridge: app-server initialize failed: " << response.jsonRpcErrorMessage().value_or("unknown error")
                           << '\n';
-                core::SNodeC::stop();
-                return;
-            }
-            if (!bridge_.initialized()) {
+                runtime_->fail();
+            } else if (!bridge_.initialized()) {
                 std::cerr << "codex-bridge: app-server initialized notification was rejected\n";
-                core::SNodeC::stop();
-                return;
+                runtime_->fail();
+            } else {
+                bridge_.setAppServerReady();
             }
-            bridge_.setAppServerReady();
         });
     }
 

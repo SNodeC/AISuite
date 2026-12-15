@@ -323,6 +323,39 @@ int main() {
     callbacks.transportDisconnected("test");
     test.expect(completions == 1, "successful response is no longer pending at teardown");
 
+    frontend::CodexBridge collision([](const Json&) {
+        return true;
+    });
+    collision.receive({{"kind", "bridge.connection"}, {"event", "opened"}, {"connectionId", "a"}, {"role", "controller"}});
+    collision.receive({{"kind", "bridge.provider"}, {"state", "ready"}, {"providerGeneration", 1}});
+    const auto raw = [&](Json id) {
+        return collision.sendRawJson({{"jsonrpc", "2.0"}, {"id", id}, {"method", "thread/list"}});
+    };
+    test.expect(raw("a-request-1") && !raw("a-request-1") && raw(7) && raw("7"), "raw request reservations preserve ID type");
+    int outcomes = 0;
+    const auto call = collision.threadList(params, [&](const auto& response) {
+        test.expect(response.getRaw().value("metadata", "") == "intact", "typed response preserves the complete envelope");
+        ++outcomes;
+    });
+    test.expect(call != "a-request-1" && !raw(call), "raw and typed calls cannot steal each other's IDs");
+    const Json answer{{"kind", "appserver"}, {"payload", {{"id", call}, {"result", {{"data", Json::array()}}}, {"metadata", "intact"}}}};
+    collision.receive(answer);
+    collision.receive(answer);
+    test.expect(outcomes == 1, "typed call is completed only once");
+    collision.setSender([](const Json&) -> bool {
+        throw std::runtime_error("transport");
+    });
+    bool threw = false;
+    try {
+        collision.threadList(params, [&](const auto& response) {
+            test.expect(!collision.providerReady() && response.jsonRpcErrorCode() == -32020, "failed sender retires authority first");
+            ++outcomes;
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    test.expect(threw && outcomes == 2, "sender exception propagates after exactly one terminal callback");
+
     connection.shutdown();
     return test.result();
 }

@@ -220,6 +220,14 @@ Use these commands individually and inspect the resulting state. `--events` star
 
 ### Supervision and controller handover
 
+Answer pending app-server requests before releasing or transferring control.
+If the bridge refuses the handover, the current controller keeps the requests
+and can still respond. An explicit decision to disable observations remains in
+effect. Once the outstanding answers are admitted, request the handover again.
+An unexpected disconnect causes the bridge to send an error for each unanswered
+request. If the provider refuses that error, the bridge retires the provider
+connection. Check the new session before acting on an uncertain outcome.
+
 `codex-mqtt-run PROFILE URL|external|stdio [external]` locks the private run directory. The URL must match the configured authenticated HTTP or HTTPS `/mcp` endpoint. It checks for an occupied listener, starts one MQTTMCP and waits for HTTP 401. Use `external` instead of the URL for an existing service or `stdio` when Codex launches MQTTMCP. Both skip standalone startup. The optional final `external` leaves the bridge to its owner and uses the frontend transport in `client.conf`. Otherwise the launcher starts the configured bridge on `PROFILE/run/codex-bridge.sock`. Use the matching client socket. The bridge owns or connects to its app-server. The launcher has no protocol logic.
 
 The client normally signals readiness on the private descriptor after discovery, source checks and local admission of the first wait. Check `events status` for the effective state. An explicit `events disable` or `events suspend` overrides startup even before provider readiness or during conversation resolution or source preparation. In that case readiness means the controller has authority and a ready provider while reception remains disarmed. Use `events enable` after disabling or `events resume` after suspension. Suspending and resuming cannot undo a disable. Repeating `events enable` with this client’s fixed configuration leaves an active grant and its in-flight request intact. A pending creation may still return its exact ID. Disarming never cancels a running inference turn.

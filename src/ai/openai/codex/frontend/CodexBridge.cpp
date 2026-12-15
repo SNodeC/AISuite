@@ -59,6 +59,17 @@ namespace ai::openai::codex::frontend {
             if (type == Kind::Notification) {
                 observations_.lifecycle(*payload);
             }
+            auto request = type == Kind::Response && id ? pending_.extract(*id) : decltype(pending_)::node_type{};
+            if (request) {
+                const auto& pending = request.mapped();
+                if (!pending.retired && !pending.interrupt.empty() && !payload->contains("error")) {
+                    observations_.turns_[pending.conversation].live[pending.interrupt] = true;
+                }
+                if (!pending.conversation.empty()) {
+                    observations_.submitted(
+                        pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload), pending.retired);
+                }
+            }
             if (const auto raw = rawHandler_; raw && (type == Kind::Request || !observationMessage(*payload))) {
                 try {
                     (*raw)(protocol::AppServerDirection::FromAppServer, *payload);
@@ -66,18 +77,8 @@ namespace ai::openai::codex::frontend {
                     std::clog << "codex-bridge-client: raw inbound callback failed\n";
                 }
             }
-            if (type == Kind::Response && id) {
-                if (auto request = pending_.extract(*id)) {
-                    const auto& pending = request.mapped();
-                    if (!pending.retired && !pending.interrupt.empty() && !payload->contains("error")) {
-                        observations_.turns_[pending.conversation].live[pending.interrupt] = true;
-                    }
-                    if (!pending.conversation.empty()) {
-                        observations_.submitted(
-                            pending.conversation, *payload, pending.terminals.get(), observationMessage(*payload), pending.retired);
-                    }
-                    pending.complete(*payload);
-                }
+            if (request) {
+                request.mapped().complete(*payload);
             } else if (type == Kind::Notification || type == Kind::Request) {
                 const auto& handlers = type == Kind::Request ? serverRequestHandlers_ : serverNotificationHandlers_;
                 const auto handler = handlers.find(*protocol::jsonRpcMethod(*payload));
@@ -128,12 +129,12 @@ namespace ai::openai::codex::frontend {
     }
 
     void CodexBridge::Pending::complete(const nlohmann::json& message) const noexcept {
-        if (handler) {
-            try {
+        try {
+            if (handler) {
                 handler(message);
-            } catch (...) {
-                std::clog << "codex-bridge-client: response callback failed\n";
             }
+        } catch (...) {
+            std::clog << "codex-bridge-client: response callback failed\n";
         }
     }
 
@@ -150,12 +151,10 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::releaseController() {
-        observations_.invalidate("controller released");
         return sendBridgeCommand({{"kind", "bridge.controller"}, {"action", "release"}});
     }
 
     bool CodexBridge::transferController(std::string targetConnectionId) {
-        observations_.invalidate("controller transfer");
         return sendBridgeCommand({{"kind", "bridge.controller"},
                                   {"action", "transfer"},
                                   {"targetConnectionId", std::move(targetConnectionId)}});
@@ -295,7 +294,14 @@ namespace ai::openai::codex::frontend {
 
     bool CodexBridge::sendBridgeCommand(nlohmann::json command) {
         const auto sender = sender_;
-        return connectionId_ && sender && (*sender)(command);
+        bool sent = false;
+        try {
+            sent = connectionId_ && sender && (*sender)(command);
+        } catch (...) {
+            transportDisconnected("frontend sender failed, delivery unknown");
+            throw;
+        }
+        return sent;
     }
 
     void CodexBridge::updateBridgeState(const nlohmann::json& message) {
@@ -315,11 +321,8 @@ namespace ai::openai::codex::frontend {
                                                               : std::nullopt;
         } else if (kind == "bridge.controller") {
             const auto controller = message.find("controllerConnectionId");
-            if (controller != message.end() && controller->is_string()) {
-                controllerConnectionId_ = controller->get<std::string>();
-            } else {
-                controllerConnectionId_.reset();
-            }
+            controllerConnectionId_ =
+                controller != message.end() && controller->is_string() ? std::optional(controller->get<std::string>()) : std::nullopt;
             if (connectionId_) {
                 role_ = controllerConnectionId_ && *controllerConnectionId_ == *connectionId_ ? protocol::Role::Controller
                                                                                               : protocol::Role::Observer;

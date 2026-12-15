@@ -9,6 +9,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 
 namespace {
     void trace(std::string_view direction, std::string_view event, const nlohmann::json& message) {
@@ -24,31 +25,57 @@ namespace {
 } // namespace
 
 int main() {
+    int result = 0;
     std::string line;
-    while (std::getline(std::cin, line)) {
+    while (result == 0 && std::getline(std::cin, line)) {
         try {
             const nlohmann::json request = nlohmann::json::parse(line);
             trace("bridge-to-provider", "jsonl-request", request);
-            if (!request.is_object() || !request.contains("id") || request.value("method", std::string{}) != "thread/list") {
-                return 2;
+            const auto method = request.value("method", std::string{});
+            if (request.contains("id") && (method == "initialize" || method == "thread/list")) {
+                const nlohmann::json payload =
+                    method == "initialize"
+                        ? nlohmann::json{{"userAgent", "stdio-test"}}
+                        : nlohmann::json{{"data", nlohmann::json::array()}, {"nextCursor", "stdio-response"}, {"wire", "stdio-jsonl"}};
+                const nlohmann::json response{{"jsonrpc", "2.0"}, {"id", request.at("id")}, {"result", payload}};
+                trace("provider-to-bridge", "jsonl-response", response);
+                std::cout << response.dump() << '\n' << std::flush;
+                if (method == "thread/list") {
+                    const nlohmann::json notification{{"jsonrpc", "2.0"},
+                                                      {"method", "thread/name/updated"},
+                                                      {"params", {{"threadId", "stdio-thread"}, {"threadName", "stdio-provider"}}}};
+                    trace("provider-to-bridge", "jsonl-notification", notification);
+                    std::cout << notification.dump() << '\n' << std::flush;
+                    const auto cursor = request.value("params", nlohmann::json::object()).value("cursor", "");
+                    if (cursor.starts_with("exit-")) {
+                        std::cout
+                            << notification.dump() << '\n'
+                            << R"({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t","turn":{"id":"last","status":"completed"}}})"
+                            << "\n{\"id\":" << std::flush;
+                        if (cursor == "exit-eof") {
+                            ::close(STDOUT_FILENO);
+                            ::usleep(40000);
+                        } else if ((cursor == "exit-descendant" || cursor == "exit-writer") && ::fork() == 0) {
+                            if (cursor == "exit-writer") {
+                                for (int i = 0; i < 48; ++i) {
+                                    std::cout << ' ' << std::flush;
+                                    ::usleep(125000);
+                                }
+                            } else {
+                                ::sleep(3);
+                            }
+                            ::_exit(0);
+                        }
+                        result = 23;
+                    }
+                }
+            } else if (method != "initialized" || request.contains("id")) {
+                result = 2;
             }
-
-            const nlohmann::json response{
-                {"jsonrpc", "2.0"},
-                {"id", request.at("id")},
-                {"result", {{"data", nlohmann::json::array()}, {"nextCursor", "stdio-response"}, {"wire", "stdio-jsonl"}}}};
-            trace("provider-to-bridge", "jsonl-response", response);
-            std::cout << response.dump() << '\n' << std::flush;
-
-            const nlohmann::json notification{{"jsonrpc", "2.0"},
-                                              {"method", "thread/name/updated"},
-                                              {"params", {{"threadId", "stdio-thread"}, {"threadName", "stdio-provider"}}}};
-            trace("provider-to-bridge", "jsonl-notification", notification);
-            std::cout << notification.dump() << '\n' << std::flush;
         } catch (const nlohmann::json::exception& exception) {
             std::cerr << "fake stdio app-server JSON error: " << exception.what() << '\n';
-            return 3;
+            result = 3;
         }
     }
-    return 0;
+    return result;
 }

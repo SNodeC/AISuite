@@ -10,8 +10,9 @@
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
 #include "apps/codex-bridge/WebSocketApplication.h"
 #endif
+#include "core/EventReceiver.h"
 #include "core/SNodeC.h"
-#include "core/timer/Timer.h"
+#include "core/file/File.h"
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
 #include "express/legacy/in/WebApp.h"
 #include "express/legacy/in6/WebApp.h"
@@ -36,15 +37,68 @@
 #include <net/rc/stream/legacy/SocketServer.h>
 #include <net/rc/stream/tls/SocketServer.h>
 #endif
-#include <net/un/stream/legacy/SocketServer.h>
 #include "utils/Config.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <exception>
+#include <fcntl.h>
 #include <iostream>
+#include <net/stdio/stream/Server.h>
+#include <net/un/stream/legacy/SocketServer.h>
+#include <stdexcept>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
+
+    using Factory = ai::openai::codex::frontend::StreamSocketContextFactory;
+    using StdioServer = net::stdio::stream::Server<Factory, ai::openai::codex::bridge::CodexBridge&, std::size_t>;
+
+    void configureStdio(const StdioServer& server, core::Descriptor& output) {
+        auto* config = server.getConfig();
+        utils::Config::configRoot.finalCallback([config, &output] {
+            const auto& root = utils::Config::configRoot;
+            if (!config->Instance::getDisabled() && !root.isConfigOnly() && core::SNodeC::state() == core::State::INITIALIZED) {
+                if (root.getOption("--daemonize")->as<bool>()) {
+                    throw CLI::ValidationError("--daemonize", "stdio requires a foreground process");
+                }
+                const int inputFd = config->Local::getInputFd();
+                const int outputFd = config->Local::getOutputFd();
+                struct stat protocol{};
+                struct stat diagnostics{};
+                if (inputFd == STDOUT_FILENO || inputFd == STDERR_FILENO || ::fcntl(inputFd, F_GETFD) < 0 ||
+                    ::fstat(outputFd, &protocol) != 0 || ::fstat(STDERR_FILENO, &diagnostics) != 0) {
+                    throw CLI::ValidationError("stdio", "Invalid frontend descriptors");
+                }
+                if (outputFd == STDERR_FILENO ||
+                    (protocol.st_dev == diagnostics.st_dev && protocol.st_ino == diagnostics.st_ino && !::isatty(outputFd))) {
+                    throw CLI::ValidationError("stdio", "Separate protocol output from stderr");
+                }
+                for (const int fd : {inputFd, outputFd}) {
+                    if (fd > STDERR_FILENO && ::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+                        throw CLI::ValidationError("stdio", "Cannot isolate frontend descriptors");
+                    }
+                }
+                // Reserve the protocol stream before SNode.C starts its console logger or the provider inherits descriptors.
+                if (outputFd == STDOUT_FILENO) {
+                    output = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+                    if (output.getFd() < 0) {
+                        throw CLI::ValidationError("stdio", "Cannot preserve protocol stdout");
+                    }
+                }
+                if (::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+                    throw CLI::ValidationError("stdio", "Cannot redirect diagnostics");
+                }
+            }
+        });
+        server.setOnConnect([config, &output](auto*) {
+            if (config->Local::getDescriptorOwnership() == net::stdio::config::DescriptorOwnership::TAKE) {
+                output = -1;
+            }
+        });
+    }
 
     template <typename Address>
     void reportListener(std::string_view name, const Address& address, const core::socket::State& state) {
@@ -80,198 +134,110 @@ int main(int argc, char* argv[]) {
     apps::codex_bridge::Configuration* const configuration = utils::Config::configRoot.newSubCommand<apps::codex_bridge::Configuration>();
     core::SNodeC::init(argc, argv);
 
-    std::string runtimeError;
-    if (!ai::openai::codex::protocol::ensurePrivateRuntimeDirectory(&runtimeError)) {
-        std::cerr << "codex-bridge: " << runtimeError << '\n';
-        return 1;
-    }
-
     int result = 1;
     try {
+        std::string runtimeError;
+        if (!ai::openai::codex::protocol::ensurePrivateRuntimeDirectory(&runtimeError)) {
+            throw std::runtime_error(runtimeError);
+        }
         ai::openai::codex::bridge::CodexBridge bridge(configuration->bridgeOptions());
         apps::codex_bridge::ProviderApplication provider(bridge, *configuration);
         const std::size_t maximumFrameBytes = configuration->maximumFrameBytes();
 
-        auto unixServer = net::un::stream::legacy::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge",
-            [](net::un::stream::legacy::config::ConfigSocketServer* config) {
-                config->Local::setSunPath(ai::openai::codex::protocol::defaultFrontendSocketPath());
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
-        auto ipv4Server = net::in::stream::legacy::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge-ipv4",
-            [](net::in::stream::legacy::config::ConfigSocketServer* config) {
-                config->Instance::setDisabled(true);
-                config->Local::setHost("127.0.0.1");
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
-        auto ipv6Server = net::in6::stream::legacy::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge-ipv6",
-            [](net::in6::stream::legacy::config::ConfigSocketServer* config) {
-                config->Instance::setDisabled(true);
-                config->Local::setHost("::1");
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
+        const auto configure = [](auto* config, bool disabled) {
+            config->Instance::setDisabled(disabled);
+            config->Connection::setReadTimeout(0)->setWriteTimeout(0);
+            config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
+        };
+        const auto listen = [&configure](const auto& server, std::string_view name, bool disabled = true) {
+            configure(server.getConfig(), disabled);
+            server.listen([name](const auto& address, const core::socket::State& state) {
+                reportListener(name, address, state);
+            });
+        };
+
+        const auto unixServer = net::un::stream::legacy::Server<Factory>("codex-bridge", bridge, maximumFrameBytes);
+        unixServer.getConfig()->Local::setSunPath(ai::openai::codex::protocol::defaultFrontendSocketPath());
+        listen(unixServer, "unix", false);
+        const auto ipv4Server = net::in::stream::legacy::Server<Factory>("codex-bridge-ipv4", bridge, maximumFrameBytes);
+        ipv4Server.getConfig()->Local::setHost("127.0.0.1");
+        listen(ipv4Server, "ipv4");
+        const auto ipv6Server = net::in6::stream::legacy::Server<Factory>("codex-bridge-ipv6", bridge, maximumFrameBytes);
+        ipv6Server.getConfig()->Local::setHost("::1");
+        listen(ipv6Server, "ipv6");
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
-        auto tlsIpv4Server = net::in::stream::tls::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge-tls-ipv4",
-            [](net::in::stream::tls::config::ConfigSocketServer* config) {
-                config->Instance::setDisabled(true);
-                config->Local::setHost("127.0.0.1");
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
-        auto tlsIpv6Server = net::in6::stream::tls::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge-tls-ipv6",
-            [](net::in6::stream::tls::config::ConfigSocketServer* config) {
-                config->Instance::setDisabled(true);
-                config->Local::setHost("::1");
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
+        const auto tlsIpv4Server = net::in::stream::tls::Server<Factory>("codex-bridge-tls-ipv4", bridge, maximumFrameBytes);
+        tlsIpv4Server.getConfig()->Local::setHost("127.0.0.1");
+        listen(tlsIpv4Server, "tls-ipv4");
+        const auto tlsIpv6Server = net::in6::stream::tls::Server<Factory>("codex-bridge-tls-ipv6", bridge, maximumFrameBytes);
+        tlsIpv6Server.getConfig()->Local::setHost("::1");
+        listen(tlsIpv6Server, "tls-ipv6");
 #endif
 #if defined(AISUITE_CODEX_FRONTEND_RFCOMM)
-        auto rfcommServer = net::rc::stream::legacy::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge-rfcomm",
-            [](net::rc::stream::legacy::config::ConfigSocketServer* config) {
-                config->Instance::setDisabled(true);
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
-        auto rfcommTlsServer = net::rc::stream::tls::Server<ai::openai::codex::frontend::StreamSocketContextFactory>(
-            "codex-bridge-rfcomm-tls",
-            [](net::rc::stream::tls::config::ConfigSocketServer* config) {
-                config->Instance::setDisabled(true);
-                config->Connection::setReadTimeout(utils::Timeval({0, 0}));
-                config->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-                config->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-            },
-            bridge,
-            maximumFrameBytes);
+        const auto rfcommServer = net::rc::stream::legacy::Server<Factory>("codex-bridge-rfcomm", bridge, maximumFrameBytes);
+        listen(rfcommServer, "rfcomm");
+        const auto rfcommTlsServer = net::rc::stream::tls::Server<Factory>("codex-bridge-rfcomm-tls", bridge, maximumFrameBytes);
+        listen(rfcommTlsServer, "rfcomm-tls");
 #endif
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
+        const auto listenWebSocket = [&](auto& app, std::string_view name, const char* host) {
+            app.getConfig()->Local::setHost(host);
+            configureWebSocketPolicy(app.getConfig(), maximumFrameBytes);
+            apps::codex_bridge::configureWebSocketApplication(
+                app, bridge, configuration->webSocketEndpoint(), maximumFrameBytes, configuration->webRoot());
+            listen(app, name);
+        };
         express::legacy::in::WebApp webSocketIpv4App("codex-bridge-websocket-ipv4");
         express::legacy::in6::WebApp webSocketIpv6App("codex-bridge-websocket-ipv6");
-        webSocketIpv4App.getConfig()->Instance::setDisabled(true);
-        webSocketIpv4App.getConfig()->Local::setHost("127.0.0.1");
-        webSocketIpv4App.getConfig()->Connection::setReadTimeout(utils::Timeval({0, 0}));
-        webSocketIpv4App.getConfig()->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-        webSocketIpv4App.getConfig()->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-        configureWebSocketPolicy(webSocketIpv4App.getConfig(), maximumFrameBytes);
-        webSocketIpv6App.getConfig()->Instance::setDisabled(true);
-        webSocketIpv6App.getConfig()->Local::setHost("::1");
-        webSocketIpv6App.getConfig()->Connection::setReadTimeout(utils::Timeval({0, 0}));
-        webSocketIpv6App.getConfig()->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-        webSocketIpv6App.getConfig()->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-        configureWebSocketPolicy(webSocketIpv6App.getConfig(), maximumFrameBytes);
-        apps::codex_bridge::configureWebSocketApplication(
-            webSocketIpv4App, bridge, configuration->webSocketEndpoint(), maximumFrameBytes, configuration->webRoot());
-        apps::codex_bridge::configureWebSocketApplication(
-            webSocketIpv6App, bridge, configuration->webSocketEndpoint(), maximumFrameBytes, configuration->webRoot());
+        listenWebSocket(webSocketIpv4App, "websocket-ipv4", "127.0.0.1");
+        listenWebSocket(webSocketIpv6App, "websocket-ipv6", "::1");
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
         express::tls::in::WebApp webSocketTlsIpv4App("codex-bridge-wss-ipv4");
         express::tls::in6::WebApp webSocketTlsIpv6App("codex-bridge-wss-ipv6");
-        webSocketTlsIpv4App.getConfig()->Instance::setDisabled(true);
-        webSocketTlsIpv4App.getConfig()->Local::setHost("127.0.0.1");
-        webSocketTlsIpv4App.getConfig()->Connection::setReadTimeout(utils::Timeval({0, 0}));
-        webSocketTlsIpv4App.getConfig()->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-        webSocketTlsIpv4App.getConfig()->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-        configureWebSocketPolicy(webSocketTlsIpv4App.getConfig(), maximumFrameBytes);
-        webSocketTlsIpv6App.getConfig()->Instance::setDisabled(true);
-        webSocketTlsIpv6App.getConfig()->Local::setHost("::1");
-        webSocketTlsIpv6App.getConfig()->Connection::setReadTimeout(utils::Timeval({0, 0}));
-        webSocketTlsIpv6App.getConfig()->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-        webSocketTlsIpv6App.getConfig()->Connection::setMaximumWriteQueueBytes(apps::codex_bridge::DefaultMaximumWriteQueueBytes);
-        configureWebSocketPolicy(webSocketTlsIpv6App.getConfig(), maximumFrameBytes);
-        apps::codex_bridge::configureWebSocketApplication(
-            webSocketTlsIpv4App, bridge, configuration->webSocketEndpoint(), maximumFrameBytes, configuration->webRoot());
-        apps::codex_bridge::configureWebSocketApplication(
-            webSocketTlsIpv6App, bridge, configuration->webSocketEndpoint(), maximumFrameBytes, configuration->webRoot());
+        listenWebSocket(webSocketTlsIpv4App, "wss-ipv4", "127.0.0.1");
+        listenWebSocket(webSocketTlsIpv6App, "wss-ipv6", "::1");
 #endif
 #endif
 
-        bool appServerStartupFailed = false;
-        static_cast<void>(core::timer::Timer::singleshotTimer(
-            [&provider, &appServerStartupFailed] {
-                if (!provider.start()) {
-                    appServerStartupFailed = true;
-                    std::cerr << "codex-bridge: app-server startup failed\n";
-                    core::SNodeC::stop();
+        core::file::File output;
+        const StdioServer stdio("codex-bridge-stdio", bridge, std::size_t(maximumFrameBytes));
+        configure(stdio.getConfig(), true);
+        configureStdio(stdio, output);
+        bool failed = false;
+        stdio.setOnDisconnect([&failed](auto* connection) {
+            const int error = connection->getDisconnectError();
+            if (error != 0 && error != EPIPE && error != ECONNRESET) {
+                failed = true;
+            }
+            core::SNodeC::stop();
+        });
+        core::EventReceiver::atNextTick([&] {
+            if (core::SNodeC::state() == core::State::RUNNING) {
+                auto* config = stdio.getConfig();
+                if (config->Instance::getDisabled()) {
+                    provider.start();
+                } else {
+                    const int outputFd = output.getFd() >= 0 ? output.getFd() : config->Local::getOutputFd();
+                    stdio.attach(config->Local::getInputFd(), outputFd, [&](const auto& address, const core::socket::State& state) {
+                        reportListener("stdio", address, state);
+                        if (state == core::socket::State::OK) {
+                            provider.start();
+                        } else {
+                            failed = true;
+                            core::SNodeC::stop();
+                        }
+                    });
                 }
-            },
-            utils::Timeval(0)));
-
-        unixServer.listen([](const net::un::SocketAddress& address, const core::socket::State& state) {
-            reportListener("unix", address, state);
+            }
         });
-        ipv4Server.listen([](const net::in::SocketAddress& address, const core::socket::State& state) {
-            reportListener("ipv4", address, state);
-        });
-        ipv6Server.listen([](const net::in6::SocketAddress& address, const core::socket::State& state) {
-            reportListener("ipv6", address, state);
-        });
-#if defined(AISUITE_CODEX_FRONTEND_TLS)
-        tlsIpv4Server.listen([](const net::in::SocketAddress& address, const core::socket::State& state) {
-            reportListener("tls-ipv4", address, state);
-        });
-        tlsIpv6Server.listen([](const net::in6::SocketAddress& address, const core::socket::State& state) {
-            reportListener("tls-ipv6", address, state);
-        });
-#endif
-#if defined(AISUITE_CODEX_FRONTEND_RFCOMM)
-        rfcommServer.listen([](const net::rc::SocketAddress& address, const core::socket::State& state) {
-            reportListener("rfcomm", address, state);
-        });
-        rfcommTlsServer.listen([](const net::rc::SocketAddress& address, const core::socket::State& state) {
-            reportListener("rfcomm-tls", address, state);
-        });
-#endif
-#if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
-        webSocketIpv4App.listen([](const net::in::SocketAddress& address, const core::socket::State& state) {
-            reportListener("websocket-ipv4", address, state);
-        });
-        webSocketIpv6App.listen([](const net::in6::SocketAddress& address, const core::socket::State& state) {
-            reportListener("websocket-ipv6", address, state);
-        });
-#if defined(AISUITE_CODEX_FRONTEND_TLS)
-        webSocketTlsIpv4App.listen([](const net::in::SocketAddress& address, const core::socket::State& state) {
-            reportListener("wss-ipv4", address, state);
-        });
-        webSocketTlsIpv6App.listen([](const net::in6::SocketAddress& address, const core::socket::State& state) {
-            reportListener("wss-ipv6", address, state);
-        });
-#endif
-#endif
-
         result = core::SNodeC::start();
         provider.stop();
-        if (appServerStartupFailed || provider.startupFailed()) {
+        if (failed || provider.failed()) {
             result = 1;
         }
     } catch (const std::exception& e) {
         std::cerr << "codex-bridge: " << e.what() << '\n';
-        return 1;
+        result = 1;
     }
     return result;
 }

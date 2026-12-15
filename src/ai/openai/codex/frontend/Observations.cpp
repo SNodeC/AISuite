@@ -65,10 +65,8 @@ namespace ai::openai::codex::frontend {
         if (status_.active() || (disabled && status_.state != "disabled") || (reason == "user" && status_.reason == "binding replaced")) {
             ++epoch_;
             timer_.cancel();
-            if (held_) {
-                ++status_.dropped;
-                held_.reset();
-            }
+            status_.dropped += held_.has_value();
+            held_.reset();
             // A sender may retire this grant inline, before handing off an unseen target.
             for (auto& [key, request] : sdk_.pending_) {
                 if (!request.interrupt.empty() && !request.handedOff &&
@@ -344,25 +342,29 @@ namespace ai::openai::codex::frontend {
                 rearm();
             } else {
                 status_.state = "processing";
+                const bool display = b.policy == "display";
                 changed(&observation);
-                if (epoch == epoch_ && authorized()) {
-                    if (b.policy == "display") {
-                        rearm();
-                    } else {
-                        held_ = std::move(observation);
-                        const auto remaining = held_->receivedMs + b.maxAgeMs - nowMs();
-                        timer_ = core::timer::Timer::singleshotTimer(
-                            [this] {
-                                held_.reset();
-                                ++status_.dropped;
-                                status_.reason = "deferred observation expired";
-                                if (pending_ == Pending::None) {
-                                    rearm();
-                                }
-                            },
-                            static_cast<double>(std::max<std::int64_t>(1, remaining)) / 1000.0);
-                        disposition();
+                if (epoch != epoch_ || !authorized()) {
+                    if (!display) {
+                        ++status_.dropped;
+                        changed();
                     }
+                } else if (display) {
+                    rearm();
+                } else {
+                    held_ = std::move(observation);
+                    const auto remaining = held_->receivedMs + b.maxAgeMs - nowMs();
+                    timer_ = core::timer::Timer::singleshotTimer(
+                        [this] {
+                            held_.reset();
+                            ++status_.dropped;
+                            status_.reason = "deferred observation expired";
+                            if (pending_ == Pending::None) {
+                                rearm();
+                            }
+                        },
+                        static_cast<double>(std::max<std::int64_t>(1, remaining)) / 1000.0);
+                    disposition();
                 }
             }
         } else {
@@ -452,11 +454,8 @@ namespace ai::openai::codex::frontend {
 
     void Observations::disconnected() {
         turns_.clear();
-        const bool unresolved = eventTurn_.has_value();
-        if (unresolved) {
-            eventTurn_.reset();
-            ++status_.uncertain;
-        }
+        const bool unresolved = std::exchange(eventTurn_, std::nullopt).has_value();
+        status_.uncertain += unresolved;
         if (status_.active()) {
             invalidate(sdk_.connectionId() ? "provider disconnected" : "frontend disconnected");
         } else if (unresolved) {

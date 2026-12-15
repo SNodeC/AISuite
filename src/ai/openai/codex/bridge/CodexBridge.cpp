@@ -51,24 +51,20 @@ namespace ai::openai::codex::bridge {
     }
 
     void CodexBridge::unregisterFrontend(std::string_view connectionId) {
-        const auto frontend = frontends_.find(std::string(connectionId));
-        if (frontend == frontends_.end()) {
-            return;
-        }
-
-        failFrontendServerRequests(connectionId, "frontend disconnected before responding");
-        std::erase_if(frontendRequestOwners_, [connectionId](const auto& entry) {
-            return entry.second.connectionId == connectionId;
-        });
-        std::erase_if(frontendRequestKeys_, [connectionId](const auto& entry) {
-            return entry.first.starts_with(std::string(connectionId) + '\n');
-        });
-
-        const bool wasController = controller_ && *controller_ == connectionId;
-        frontends_.erase(frontend);
-        if (wasController) {
-            controller_.reset();
-            broadcastController();
+        const auto removed = frontends_.extract(std::string(connectionId));
+        if (removed) {
+            const auto& id = removed.key();
+            std::erase_if(frontendRequestOwners_, [&](const auto& entry) {
+                return entry.second.connectionId == id;
+            });
+            std::erase_if(frontendRequestKeys_, [prefix = id + '\n'](const auto& entry) {
+                return entry.first.starts_with(prefix);
+            });
+            if (controller_ == id) {
+                controller_.reset();
+                failFrontendServerRequests(id, "frontend disconnected before responding");
+                broadcastController();
+            }
         }
     }
 
@@ -92,6 +88,7 @@ namespace ai::openai::codex::bridge {
     }
 
     void CodexBridge::receiveFromAppServer(const nlohmann::json& message) {
+        const auto generation = providerGeneration_;
         if (rawHandler_) {
             try {
                 rawHandler_(protocol::AppServerDirection::FromAppServer, message);
@@ -100,96 +97,65 @@ namespace ai::openai::codex::bridge {
             }
         }
 
-        const protocol::JsonRpcKind kind = protocol::classifyJsonRpc(message);
-        const std::optional<std::string> id = protocol::jsonRpcIdKey(message);
-        if (kind == protocol::JsonRpcKind::Response && id) {
-            const auto local = localRequests_.find(*id);
-            if (local != localRequests_.end()) {
-                LocalResponseHandler handler = std::move(local->second.handler);
-                localRequests_.erase(local);
-                if (handler) {
+        if (generation == providerGeneration_) {
+            const auto kind = protocol::classifyJsonRpc(message);
+            const auto id = protocol::jsonRpcIdKey(message);
+            if (kind == protocol::JsonRpcKind::Response && id) {
+                if (auto local = localRequests_.extract(*id)) {
+                    if (const auto& handler = local.mapped().handler) {
+                        try {
+                            handler(message);
+                        } catch (...) {
+                            std::clog << "codex-bridge: local response callback failed\n";
+                        }
+                    }
+                } else if (auto owner = frontendRequestOwners_.extract(*id)) {
+                    const auto& request = owner.mapped();
+                    frontendRequestKeys_.erase(request.frontendKey);
+                    const auto frontend = frontends_.find(request.connectionId);
+                    if (frontend != frontends_.end()) {
+                        auto envelope = protocol::appServerEnvelope(request.connectionId, frontend->second.role, nextSequence(), message);
+                        envelope["payload"]["id"] = request.frontendId;
+                        sendTo(request.connectionId, envelope);
+                    }
+                } else {
+                    emitDiagnostic("unmatched-appserver-response",
+                                   "app-server response has no local or frontend request owner",
+                                   std::nullopt,
+                                   {{"id", message["id"]}});
+                }
+            } else if (kind == protocol::JsonRpcKind::Request && id) {
+                const auto& method = message.at("method").get_ref<const std::string&>();
+                if (appServerRequestOwners_.contains(*id)) {
+                    sendToAppServer(protocol::jsonRpcError(message["id"], -32600, "duplicate app-server request id"));
+                    emitDiagnostic("duplicate-appserver-request-id",
+                                   "app-server reused an outstanding server-request id",
+                                   std::nullopt,
+                                   {{"id", message["id"]}, {"method", method}});
+                } else if (const auto local = serverRequestHandlers_.find(method); local != serverRequestHandlers_.end() && local->second) {
+                    appServerRequestOwners_.emplace(*id, ServerRequestOwner{ServerRequestOwnerKind::LocalApplication, {}, message["id"]});
+                    LocalEventHandler handler = local->second;
                     try {
                         handler(message);
                     } catch (...) {
-                        std::clog << "codex-bridge: local response callback failed\n";
+                        std::clog << "codex-bridge: local server-request callback failed\n";
+                        if (generation == providerGeneration_ && appServerRequestOwners_.erase(*id)) {
+                            refuseServerRequest(message["id"], -32603, "local request handler failed");
+                        }
                     }
-                }
-                return;
-            }
-
-            const auto owner = frontendRequestOwners_.find(*id);
-            if (owner != frontendRequestOwners_.end()) {
-                const FrontendRequest request = owner->second;
-                frontendRequestOwners_.erase(owner);
-                frontendRequestKeys_.erase(request.frontendKey);
-                const auto frontend = frontends_.find(request.connectionId);
-                if (frontend != frontends_.end()) {
-                    nlohmann::json response = message;
-                    response["id"] = request.frontendId;
-                    sendTo(request.connectionId,
-                           protocol::appServerEnvelope(request.connectionId, frontend->second.role, nextSequence(), response));
-                }
-                return;
-            }
-
-            emitDiagnostic("unmatched-appserver-response",
-                           "app-server response has no local or frontend request owner",
-                           std::nullopt,
-                           {{"id", message["id"]}});
-            return;
-        }
-
-        if (kind == protocol::JsonRpcKind::Request && id) {
-            const std::optional<std::string> method = protocol::jsonRpcMethod(message);
-            if (!method) {
-                emitDiagnostic("invalid-appserver-request", "app-server request has no method", std::nullopt);
-                return;
-            }
-            if (appServerRequestOwners_.contains(*id)) {
-                sendToAppServer(protocol::jsonRpcError(message["id"], -32600, "duplicate app-server request id"));
-                emitDiagnostic("duplicate-appserver-request-id",
-                               "app-server reused an outstanding server-request id",
-                               std::nullopt,
-                               {{"id", message["id"]}, {"method", *method}});
-                return;
-            }
-
-            const auto localHandler = serverRequestHandlers_.find(*method);
-            if (localHandler != serverRequestHandlers_.end() && localHandler->second) {
-                appServerRequestOwners_.emplace(*id,
-                                                ServerRequestOwner{ServerRequestOwnerKind::LocalApplication, std::string{}, message["id"]});
-                LocalEventHandler handler = localHandler->second;
-                try {
-                    handler(message);
-                } catch (...) {
-                    std::clog << "codex-bridge: local server-request callback failed\n";
-                    sendToAppServer(protocol::jsonRpcError(message["id"], -32603, "local request handler failed"));
-                    appServerRequestOwners_.erase(*id);
-                }
-                return;
-            }
-
-            if (controller_) {
-                const auto controller = frontends_.find(*controller_);
-                if (controller != frontends_.end()) {
+                } else if (controller_) {
                     appServerRequestOwners_.emplace(*id, ServerRequestOwner{ServerRequestOwnerKind::Frontend, *controller_, message["id"]});
-                    sendTo(*controller_, protocol::appServerEnvelope(*controller_, controller->second.role, nextSequence(), message));
-                    return;
+                    sendTo(*controller_, protocol::appServerEnvelope(*controller_, protocol::Role::Controller, nextSequence(), message));
+                } else {
+                    refuseServerRequest(message["id"], -32010, "no handler or controller is available");
+                    emitDiagnostic("appserver-request-without-handler",
+                                   "app-server request cannot be delivered because no local handler or controller is available",
+                                   std::nullopt,
+                                   {{"id", message["id"]}, {"method", method}});
                 }
-            }
-
-            sendToAppServer(protocol::jsonRpcError(message["id"], -32010, "no handler or controller is available"));
-            emitDiagnostic("appserver-request-without-handler",
-                           "app-server request cannot be delivered because no local handler or controller is available",
-                           std::nullopt,
-                           {{"id", message["id"]}, {"method", *method}});
-            return;
-        }
-
-        if (kind == protocol::JsonRpcKind::Notification) {
-            const std::optional<std::string> method = protocol::jsonRpcMethod(message);
-            if (method) {
-                if (*method == "serverRequest/resolved") {
+            } else if (kind == protocol::JsonRpcKind::Notification) {
+                const auto& method = message.at("method").get_ref<const std::string&>();
+                if (method == "serverRequest/resolved") {
                     const auto params = message.find("params");
                     if (params != message.end() && params->is_object()) {
                         const auto requestId = params->find("requestId");
@@ -199,7 +165,7 @@ namespace ai::openai::codex::bridge {
                         }
                     }
                 }
-                const auto localHandler = serverNotificationHandlers_.find(*method);
+                const auto localHandler = serverNotificationHandlers_.find(method);
                 if (localHandler != serverNotificationHandlers_.end() && localHandler->second) {
                     LocalEventHandler handler = localHandler->second;
                     try {
@@ -208,23 +174,22 @@ namespace ai::openai::codex::bridge {
                         std::clog << "codex-bridge: local notification callback failed\n";
                     }
                 }
-            }
-            std::vector<std::string> ids;
-            ids.reserve(frontends_.size());
-            for (const auto& [connectionId, record] : frontends_) {
-                static_cast<void>(record);
-                ids.push_back(connectionId);
-            }
-            for (const std::string& connectionId : ids) {
-                const auto frontend = frontends_.find(connectionId);
-                if (frontend != frontends_.end()) {
-                    sendTo(connectionId, protocol::appServerEnvelope(connectionId, frontend->second.role, nextSequence(), message));
+                std::vector<std::string> ids;
+                ids.reserve(frontends_.size());
+                for (const auto& [connectionId, record] : frontends_) {
+                    static_cast<void>(record);
+                    ids.push_back(connectionId);
                 }
+                for (const std::string& connectionId : ids) {
+                    const auto frontend = frontends_.find(connectionId);
+                    if (generation == providerGeneration_ && frontend != frontends_.end()) {
+                        sendTo(connectionId, protocol::appServerEnvelope(connectionId, frontend->second.role, nextSequence(), message));
+                    }
+                }
+            } else {
+                emitDiagnostic("invalid-appserver-message", "app-server emitted an invalid JSON-RPC message", std::nullopt);
             }
-            return;
         }
-
-        emitDiagnostic("invalid-appserver-message", "app-server emitted an invalid JSON-RPC message", std::nullopt);
     }
 
     void CodexBridge::appServerConnected() {
@@ -244,9 +209,9 @@ namespace ai::openai::codex::bridge {
 
     void CodexBridge::appServerDisconnected(std::string_view reason) {
         appServerReady_ = false;
+        appServerRequestOwners_.clear();
         failLocalRequests(reason);
         failFrontendRequests(reason);
-        appServerRequestOwners_.clear();
         broadcast(protocol::providerEvent("disconnected", providerGeneration_, nextSequence(), reason));
         emitDiagnostic("appserver-disconnected",
                        "app-server transport disconnected",
@@ -277,38 +242,21 @@ namespace ai::openai::codex::bridge {
     bool CodexBridge::sendRawJson(const nlohmann::json& message) {
         const protocol::JsonRpcKind kind = protocol::classifyJsonRpc(message);
         const std::optional<std::string> id = protocol::jsonRpcIdKey(message);
-        if (kind == protocol::JsonRpcKind::Invalid) {
-            return false;
-        }
-
-        if (kind == protocol::JsonRpcKind::Request) {
-            if (!id || localRequests_.contains(*id) || frontendRequestOwners_.contains(*id)) {
-                return false;
-            }
-            localRequests_.emplace(*id, LocalRequest{message["id"], LocalResponseHandler{}});
-            if (!sendToAppServer(message)) {
+        bool admitted = false;
+        if (kind == protocol::JsonRpcKind::Request && id && !frontendRequestOwners_.contains(*id) &&
+            localRequests_.try_emplace(*id, LocalRequest{message["id"], LocalResponseHandler{}}).second) {
+            admitted = sendToAppServer(message);
+            if (!admitted) {
                 localRequests_.erase(*id);
-                return false;
             }
-            return true;
-        }
-
-        if (kind == protocol::JsonRpcKind::Response) {
-            if (!id) {
-                return false;
-            }
+        } else if (kind == protocol::JsonRpcKind::Response && id) {
             const auto owner = appServerRequestOwners_.find(*id);
-            if (owner == appServerRequestOwners_.end() || owner->second.kind != ServerRequestOwnerKind::LocalApplication) {
-                return false;
-            }
-            if (!sendToAppServer(message)) {
-                return false;
-            }
-            appServerRequestOwners_.erase(owner);
-            return true;
+            admitted = owner != appServerRequestOwners_.end() && owner->second.kind == ServerRequestOwnerKind::LocalApplication &&
+                       sendToAppServer(message, id);
+        } else if (kind == protocol::JsonRpcKind::Notification) {
+            admitted = sendToAppServer(message);
         }
-
-        return sendToAppServer(message);
+        return admitted;
     }
 
     void CodexBridge::onRawJson(RawHandler handler) {
@@ -345,22 +293,16 @@ namespace ai::openai::codex::bridge {
         }
 
         if (kind == protocol::JsonRpcKind::Response) {
-            if (!id) {
-                reject(connectionId, *payload, -32600, "app-server response is missing an id");
-                return;
-            }
-            const auto owner = appServerRequestOwners_.find(*id);
+            const auto owner = id ? appServerRequestOwners_.find(*id) : appServerRequestOwners_.end();
             if (owner == appServerRequestOwners_.end() || owner->second.kind != ServerRequestOwnerKind::Frontend ||
                 owner->second.frontendConnectionId != connectionId) {
                 reject(connectionId, *payload, -32004, "response does not match a server request delivered to this frontend");
                 return;
             }
-            if (!sendToAppServer(*payload)) {
-                appServerRequestOwners_.erase(owner);
+            const auto generation = providerGeneration_;
+            if (!sendToAppServer(*payload, id) && generation == providerGeneration_ && appServerRequestOwners_.contains(*id)) {
                 reject(connectionId, *payload, -32005, "app-server transport rejected the response");
-                return;
             }
-            appServerRequestOwners_.erase(owner);
             return;
         }
 
@@ -412,12 +354,13 @@ namespace ai::openai::codex::bridge {
     }
 
     void CodexBridge::handleControllerCommand(std::string_view connectionId, const nlohmann::json& message) {
-        const auto actionMember = message.find("action");
-        const std::string action = actionMember != message.end() && actionMember->is_string()
-            ? actionMember->get<std::string>()
-            : std::string{};
+        const auto field = [&](const char* name) {
+            const auto it = message.find(name);
+            return it != message.end() && it->is_string() ? it->get<std::string>() : std::string{};
+        };
+        const auto action = field("action");
         if (action == "claim") {
-            if (!controller_ || *controller_ == connectionId) {
+            if (!controller_ || controller_ == connectionId) {
                 setController(std::string(connectionId));
             } else {
                 emitDiagnostic("controller-claim-rejected",
@@ -425,34 +368,25 @@ namespace ai::openai::codex::bridge {
                                connectionId,
                                {{"controllerConnectionId", *controller_}});
             }
-            return;
-        }
-        if (action == "release") {
-            if (controller_ && *controller_ == connectionId) {
+        } else if (action == "release" || action == "transfer") {
+            const auto target = field("targetConnectionId");
+            const auto rejection = "controller-" + action + "-rejected";
+            if (controller_ != connectionId) {
+                emitDiagnostic(rejection, "only the controller may hand over control", connectionId);
+            } else if (std::ranges::any_of(appServerRequestOwners_, [&](const auto& entry) {
+                           return entry.second.frontendConnectionId == connectionId;
+                       })) {
+                emitDiagnostic(rejection, "Please answer the pending app-server requests before handing over control.", connectionId);
+            } else if (action == "release") {
                 setController(std::nullopt);
+            } else if (frontends_.contains(target)) {
+                setController(target);
             } else {
-                emitDiagnostic("controller-release-rejected", "frontend is not the controller", connectionId);
+                emitDiagnostic(rejection, "target frontend does not exist", connectionId, {{"targetConnectionId", target}});
             }
-            return;
+        } else {
+            emitDiagnostic("controller-command-invalid", "controller command requires claim, release, or transfer action", connectionId);
         }
-        if (action == "transfer") {
-            if (!controller_ || *controller_ != connectionId) {
-                emitDiagnostic("controller-transfer-rejected", "only the controller may transfer control", connectionId);
-                return;
-            }
-            const auto targetMember = message.find("targetConnectionId");
-            const std::string target = targetMember != message.end() && targetMember->is_string()
-                ? targetMember->get<std::string>()
-                : std::string{};
-            if (!frontends_.contains(target)) {
-                emitDiagnostic(
-                    "controller-transfer-rejected", "target frontend does not exist", connectionId, {{"targetConnectionId", target}});
-                return;
-            }
-            setController(target);
-            return;
-        }
-        emitDiagnostic("controller-command-invalid", "controller command requires claim, release, or transfer action", connectionId);
     }
 
     bool CodexBridge::mayForward(std::string_view connectionId, const nlohmann::json& payload) const {
@@ -536,7 +470,11 @@ namespace ai::openai::codex::bridge {
                    protocol::appServerEnvelope(
                        connectionId, frontend->second.role, nextSequence(), protocol::jsonRpcError(payload["id"], code, reason)));
         } else {
-            emitDiagnostic("frontend-message-rejected", reason, connectionId, {{"errorCode", code}});
+            nlohmann::json details{{"errorCode", code}};
+            if (code == -32005 && protocol::classifyJsonRpc(payload) == protocol::JsonRpcKind::Response) {
+                details["requestId"] = payload.at("id");
+            }
+            emitDiagnostic("frontend-message-rejected", reason, connectionId, std::move(details));
         }
     }
 
@@ -597,18 +535,22 @@ namespace ai::openai::codex::bridge {
         broadcast(protocol::controllerEvent(id, nextSequence()));
     }
 
-    bool CodexBridge::sendToAppServer(const nlohmann::json& message) {
-        if (appServer_ == nullptr || !appServer_->isConnected() || !appServer_->send(message)) {
-            return false;
-        }
-        if (rawHandler_) {
-            try {
-                rawHandler_(protocol::AppServerDirection::ToAppServer, message);
-            } catch (...) {
-                std::clog << "codex-bridge: raw outbound callback failed\n";
+    bool CodexBridge::sendToAppServer(const nlohmann::json& message, const std::optional<std::string>& answer) {
+        const auto generation = providerGeneration_;
+        const bool admitted = appServer_ && appServer_->isConnected() && appServer_->send(message);
+        if (admitted && generation == providerGeneration_) {
+            if (answer) {
+                appServerRequestOwners_.erase(*answer);
+            }
+            if (rawHandler_) {
+                try {
+                    rawHandler_(protocol::AppServerDirection::ToAppServer, message);
+                } catch (...) {
+                    std::clog << "codex-bridge: raw outbound callback failed\n";
+                }
             }
         }
-        return true;
+        return admitted;
     }
 
     std::string CodexBridge::requestTyped(std::string_view method, std::optional<nlohmann::json> params, LocalResponseHandler handler) {
@@ -676,16 +618,27 @@ namespace ai::openai::codex::bridge {
         }
     }
 
+    void CodexBridge::refuseServerRequest(const nlohmann::json& id, int code, std::string_view reason) {
+        const auto generation = providerGeneration_;
+        if (!sendToAppServer(protocol::jsonRpcError(id, code, reason)) && generation == providerGeneration_ && appServer_ &&
+            appServer_->isConnected()) {
+            appServerDisconnected("unable to refuse unanswered app-server request");
+        }
+    }
+
     void CodexBridge::failFrontendServerRequests(std::string_view connectionId, std::string_view reason) {
-        std::vector<std::pair<std::string, nlohmann::json>> failed;
+        std::vector<std::string> failed;
         for (const auto& [key, owner] : appServerRequestOwners_) {
-            if (owner.kind == ServerRequestOwnerKind::Frontend && owner.frontendConnectionId == connectionId) {
-                failed.emplace_back(key, owner.id);
+            if (owner.frontendConnectionId == connectionId) {
+                failed.push_back(key);
             }
         }
-        for (const auto& [key, id] : failed) {
-            sendToAppServer(protocol::jsonRpcError(id, -32011, reason));
-            appServerRequestOwners_.erase(key);
+        for (const auto& key : failed) {
+            const auto owner = appServerRequestOwners_.find(key);
+            if (owner != appServerRequestOwners_.end() && owner->second.frontendConnectionId == connectionId) {
+                const auto request = appServerRequestOwners_.extract(owner);
+                refuseServerRequest(request.mapped().id, -32011, reason);
+            }
         }
     }
 

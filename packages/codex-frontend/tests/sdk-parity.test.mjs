@@ -296,3 +296,57 @@ test("Promise requests resolve to the same complete response envelope", async ()
         result: {thread: {id: "thread"}},
     });
 });
+
+test("raw and typed calls reserve one namespace independently from server requests", () => {
+    const sent = [];
+    const client = readyClient(message => { sent.push(message); return true; });
+    const raw = id => client.sendRawJson({id, method: "thread/list"});
+    const reserved = "frontend-7-request-1";
+    assert.ok(raw(reserved));
+    assert.ok(!raw(reserved));
+    assert.ok(raw(7) && raw("7"));
+    const replies = [];
+    const id = client.request("thread/list", {}, response => replies.push(response));
+    assert.notEqual(id, reserved);
+    assert.ok(!raw(id));
+    assert.ok(client.sendRawJson({id, result: {decision: "decline"}}));
+    assert.equal(sent.length, 5);
+    const payload = {jsonrpc: "2.0", id, result: {data: []}, extra: true};
+    for (const reply of [{id: reserved, result: {}}, payload, payload]) {
+        client.receive({kind: "appserver", payload: reply});
+    }
+    assert.deepEqual(replies, [payload]);
+    client.setSender(() => false);
+    assert.ok(!raw("retry"));
+    client.setSender(() => true);
+    assert.ok(raw("retry"));
+});
+
+test("reentrant failure callbacks see retired authority and cannot leak a new request", () => {
+    for (const disconnect of [true, false]) {
+        const sent = [];
+        const client = readyClient(message => { sent.push(message); return true; });
+        const states = [];
+        client.request("thread/list", {}, () => {
+            states.push([client.connectionId, client.providerGeneration, client.providerReady]);
+            client.request("thread/list", {}, reply => states.push(reply.error.code));
+        });
+        if (disconnect) {
+            client.transportDisconnected("lost");
+        } else {
+            client.receive({kind:"bridge.provider", state:"connected", providerGeneration:2});
+        }
+        assert.deepEqual(states, disconnect ? [[undefined,0,false],-32021] : [["frontend-7",2,false],-32002]);
+        assert.equal(sent.length, 1);
+    }
+});
+
+test("sender exceptions retire pending delivery as unknown and preserve the exception contract", () => {
+    const client = readyClient(() => { throw new Error("transport"); });
+    const results = [];
+    assert.throws(() => client.request("thread/list", {}, response => results.push(response)), /transport/);
+    client.transportDisconnected("closed");
+    assert.equal(results.length, 1);
+    assert.equal(results[0].error.code, -32020);
+    assert.match(results[0].error.message, /unknown/);
+});

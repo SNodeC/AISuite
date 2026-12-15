@@ -75,6 +75,21 @@ The bridge and interactive client use the same private runtime socket default wh
 
 **Expected result:** `connected using Unix JSONL`, followed by a `thread/list` JSON response after `threads`. An empty thread list is a valid result. This verifies transport, bridge routing and app-server readiness without creating a thread or making a paid model request. Provider-startup or protocol errors are failures, not successful empty responses.
 
+#### Run a private bridge over stdio
+
+A parent that speaks the frontend JSONL protocol can launch the bridge in the foreground with two independent stdio connections.
+
+```sh
+codex-bridge --config-file /dev/null --daemonize=false \
+  codex --app-server-transport stdio \
+  codex-bridge --disabled=true \
+  codex-bridge-stdio --disabled=false
+```
+
+The parent sends frontend envelopes on stdin and reads them from stdout. Keep stderr separate for diagnostics. The bridge starts its own app-server on separate pipes after the frontend attaches. Closing the frontend ends the bridge and its owned app-server. An app-server reached over a Unix or TCP WebSocket remains under its existing owner.
+
+The `codex-bridge-stdio` instance is disabled by default. This example disables the default Unix listener, so independent controllers cannot connect. Use a listening endpoint for handover between independent frontends. Controller and observer permissions apply on every transport.
+
 #### Serve a browser frontend
 
 With WebSocket support built, enable a loopback listener:
@@ -157,7 +172,7 @@ Generation checks and cross-language equality tests detect drift. Protocol cover
 
 #### Transports that fit the application
 
-The app-server side supports an owned **stdio JSONL** process or an externally managed app-server over **Unix, IPv4 or IPv6 WebSocket**. Frontend transports include Unix streams, TCP, optional TLS, HTTP/WebSocket and optional RFCOMM, depending on the installed SNode.C components and build options.
+The app-server side supports an owned **stdio JSONL** process or an externally managed app-server over **Unix, IPv4 or IPv6 WebSocket**. Frontend transports include stdio, Unix streams, TCP, optional TLS, HTTP/WebSocket and optional RFCOMM, depending on the installed SNode.C components and build options.
 
 All carry the same bridge semantics. Transport selection does not create another agent implementation. See the [transport and lifecycle reference](docs/architecture/codex-bridge.md#banner).
 

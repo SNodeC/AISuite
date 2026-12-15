@@ -523,6 +523,14 @@ Only one frontend client is authoritative at a time.
 - selected-thread auto-switching is not a bridge policy
 - mutating observer requests are rejected or ignored with diagnostics
 
+#### External observations — architecture freeze
+
+The current design is frozen. Each bridge has at most one active controller. Its optional [external observation binding](../guides/agent-providers.md#external-observations) connects one authorized source to one destination conversation. Opening another thread or selecting a different skill does not create another binding or grant controller authority.
+
+For concurrent, independently controlled observation sessions, use separate bridge instances, each with its own controller and binding. Choose separate workspaces for project-specific skills and separate `CODEX_HOME` directories when independent configuration and session storage are needed. Skill selection alone does not require a separate home.
+
+**Deferred design question.** Could one controller manage several independently authorized bindings on the same bridge, each targeting its own conversation? Revisit this only if concurrent sessions need to share a bridge. Preserve explicit controller handoff and a single authority for the provider connection.
+
 ### Transport model
 
 Frontend transports are SNode.C transport concerns and may include:

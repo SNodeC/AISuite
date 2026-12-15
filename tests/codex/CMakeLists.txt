@@ -7,6 +7,17 @@ if(TARGET codex-bridge-client)
     )
     set_tests_properties(CodexControllerTest PROPERTIES TIMEOUT 45)
     add_test(
+        NAME CodexBridgeStdioTest
+        COMMAND
+            ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bridge_stdio.py
+            $<TARGET_FILE:codex-bridge> $<TARGET_FILE:CodexFakeStdioAppServer>
+            $<$<TARGET_EXISTS:CodexWebSocketProviderAcceptanceTest>:$<TARGET_FILE:CodexWebSocketProviderAcceptanceTest>>
+    )
+    set_tests_properties(
+        CodexBridgeStdioTest PROPERTIES LABELS "codex;transport;stdio" TIMEOUT
+                                        45
+    )
+    add_test(
         NAME CodexClientRuntimePathTest
         COMMAND
             ${CMAKE_COMMAND} -DCLIENT=$<TARGET_FILE:codex-bridge-client>
@@ -102,7 +113,7 @@ if(AISUITE_ENABLE_CODEX_FRONTEND_TLS
     )
 endif()
 
-set(codex_stream_socket "${CMAKE_CURRENT_BINARY_DIR}/codex-transport.sock")
+set(codex_stream_socket "codex-transport.sock")
 find_program(AISUITE_CODEX_CODEX_EXECUTABLE codex)
 foreach(transport IN ITEMS unix ipv4 ipv6)
     string(REPLACE "-" "_" transport_id "${transport}")
@@ -190,7 +201,7 @@ if(AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET
                 snodec::websocket-client
     )
     set(codex_provider_socket
-        "${CMAKE_CURRENT_BINARY_DIR}/codex-provider.sock")
+        "codex-provider.sock")
     foreach(transport IN ITEMS unix ipv4 ipv6)
         add_test(
             NAME CodexProvider_websocket_${transport}

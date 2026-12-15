@@ -6,7 +6,6 @@
 #define APPS_CODEX_BRIDGE_PROVIDERAPPLICATION_H
 
 #include <memory>
-#include <sys/types.h>
 
 namespace ai::openai::codex::bridge {
     class CodexBridge;
@@ -26,13 +25,12 @@ namespace apps::codex_bridge {
         ProviderApplication(const ProviderApplication&) = delete;
         ProviderApplication& operator=(const ProviderApplication&) = delete;
 
-        bool start();
-        bool startupFailed() const noexcept;
+        void start();
+        bool failed() const noexcept;
         void stop() noexcept;
-        pid_t appServerPid() const noexcept;
 
     private:
-        void providerLifecycleChanged(bool connected);
+        void initialize();
 
         ai::openai::codex::bridge::CodexBridge& bridge_;
         std::unique_ptr<Runtime> runtime_;

@@ -231,7 +231,7 @@ namespace ai::openai::codex::bridge {
         void sendTo(std::string_view connectionId, const nlohmann::json& message);
         void broadcast(const nlohmann::json& message);
         void broadcastController();
-        bool sendToAppServer(const nlohmann::json& message);
+        bool sendToAppServer(const nlohmann::json& message, const std::optional<std::string>& answer = std::nullopt);
         std::string requestTyped(std::string_view method,
                                  std::optional<nlohmann::json> params,
                                  LocalResponseHandler handler);
@@ -240,6 +240,7 @@ namespace ai::openai::codex::bridge {
         bool sendServerError(const nlohmann::json& id, int code, std::string_view message, nlohmann::json data);
         void registerServerRequestHandler(std::string_view method, LocalEventHandler handler);
         void registerServerNotificationHandler(std::string_view method, LocalEventHandler handler);
+        void refuseServerRequest(const nlohmann::json& id, int code, std::string_view reason);
         void failFrontendServerRequests(std::string_view connectionId, std::string_view reason);
         void failFrontendRequests(std::string_view reason);
         void failLocalRequests(std::string_view reason);

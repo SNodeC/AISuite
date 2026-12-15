@@ -10,10 +10,8 @@
 #include <Log.h>
 #include <cerrno>
 #include <csignal>
-#include <optional>
 #include <poll.h>
 #include <stdexcept>
-#include <string>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <utility>
@@ -33,13 +31,13 @@ namespace ai::openai::codex::provider {
         }
 
         int relocateAboveStandardDescriptors(int descriptor) {
-            if (descriptor < 0 || descriptor > STDERR_FILENO) {
-                return descriptor;
+            int relocated = descriptor;
+            if (descriptor >= 0 && descriptor <= STDERR_FILENO) {
+                relocated = ::fcntl(descriptor, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+                const int savedErrno = errno;
+                core::system::close(descriptor);
+                errno = savedErrno;
             }
-            const int relocated = ::fcntl(descriptor, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-            const int savedErrno = errno;
-            core::system::close(descriptor);
-            errno = savedErrno;
             return relocated;
         }
 
@@ -59,28 +57,23 @@ namespace ai::openai::codex::provider {
     }
 
     void ChildExitObserver::terminateAndReap(pid_t pid) noexcept {
-        if (pid <= 0) {
-            return;
-        }
-
-        static_cast<void>(::kill(-pid, SIGTERM));
-        const int pidfd = relocateAboveStandardDescriptors(openPidFd(pid));
-        bool exited = false;
-        if (pidfd >= 0) {
-            pollfd descriptor{.fd = pidfd, .events = POLLIN, .revents = 0};
-            const int result = ::poll(&descriptor, 1, 1000);
-            exited = result > 0 && (descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
-            core::system::close(pidfd);
-        }
-        if (!exited) {
+        if (pid > 0) {
+            static_cast<void>(::kill(-pid, SIGTERM));
+            const int pidfd = relocateAboveStandardDescriptors(openPidFd(pid));
+            if (pidfd >= 0) {
+                pollfd descriptor{.fd = pidfd, .events = POLLIN, .revents = 0};
+                static_cast<void>(::poll(&descriptor, 1, 1000));
+                core::system::close(pidfd);
+            }
+            // The group can outlive its leader. Retire it while the pid is still reserved.
             static_cast<void>(::kill(-pid, SIGKILL));
-        }
 
-        int status = 0;
-        pid_t waited = -1;
-        do {
-            waited = ::waitpid(pid, &status, 0);
-        } while (waited < 0 && errno == EINTR);
+            int status = 0;
+            pid_t waited = -1;
+            do {
+                waited = ::waitpid(pid, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+        }
     }
 
     ChildExitObserver::ChildExitObserver(int pidfd, Callback onExit, Callback onClosed)
@@ -110,10 +103,25 @@ namespace ai::openai::codex::provider {
         }
     }
 
+    void ChildExitObserver::drain() {
+        setTimeout(utils::Timeval({1, 0}));
+    }
+
     void ChildExitObserver::readEvent() {
-        Callback callback = std::move(onExit_);
-        ReadEventReceiver::disable();
-        if (callback) {
+        // Keep the pid reserved while the independent stdout sink drains.
+        suspend();
+        drain();
+        if (const auto callback = onExit_) {
+            callback(this);
+        }
+    }
+
+    void ChildExitObserver::readTimeout() {
+        setTimeout(TIMEOUT::DISABLE);
+        if (isSuspended()) {
+            disable();
+        }
+        if (const auto callback = onExit_) {
             callback(this);
         }
     }
@@ -127,13 +135,10 @@ namespace ai::openai::codex::provider {
     }
 
     void ChildExitObserver::shutdownEvent(const core::ShutdownContext&) {
-        onExit_ = {};
-        Callback callback = std::move(onClosed_);
+        const auto callback = std::move(onClosed_);
+        detach();
         if (callback) {
             callback(this);
-        }
-        if (ReadEventReceiver::isEnabled()) {
-            ReadEventReceiver::disable();
         }
     }
 

@@ -19,46 +19,44 @@ namespace ai::openai::codex::protocol {
     }
 
     bool JsonLineFramer::consume(std::string_view bytes, const MessageHandler& onMessage, const ErrorHandler& onError) {
-        if (failed_) {
-            return false;
-        }
-
-        compact();
-        buffer_.append(bytes);
-        while (true) {
-            const std::size_t newline = buffer_.find('\n', bufferOffset_);
-            if (newline == std::string::npos) {
-                if (bufferedBytes() > maximumFrameBytes_) {
-                    return fail("JSONL frame exceeds configured maximum before delimiter", onError);
+        bool accepted = !failed_;
+        if (accepted) {
+            // A nonzero offset means a dispatch threw or reentered before scanning the tail.
+            const auto scan = bufferOffset_ ? bufferOffset_ : buffer_.size();
+            buffer_.append(bytes);
+            auto newline = buffer_.find('\n', scan);
+            while (accepted && newline != std::string::npos) {
+                const auto bytesInLine = newline - bufferOffset_;
+                if (bytesInLine > maximumFrameBytes_) {
+                    accepted = fail("JSONL frame exceeds configured maximum", onError);
+                } else {
+                    auto line = std::string_view(buffer_).substr(bufferOffset_, bytesInLine);
+                    bufferOffset_ = newline + 1;
+                    if (line.ends_with('\r')) {
+                        line.remove_suffix(1);
+                    }
+                    if (!line.empty()) {
+                        nlohmann::json message;
+                        try {
+                            message = nlohmann::json::parse(line);
+                        } catch (const nlohmann::json::exception& exception) {
+                            accepted = fail(std::string("invalid JSONL frame: ") + exception.what(), onError);
+                        }
+                        if (accepted) {
+                            onMessage(std::move(message));
+                        }
+                    }
+                    newline = buffer_.find('\n', bufferOffset_);
                 }
-                compact();
-                return true;
             }
-            const std::size_t lineBytes = newline - bufferOffset_;
-            if (lineBytes > maximumFrameBytes_) {
-                return fail("JSONL frame exceeds configured maximum", onError);
+            if (accepted && bufferedBytes() > maximumFrameBytes_) {
+                accepted = fail("JSONL frame exceeds configured maximum before delimiter", onError);
+            } else if (bufferOffset_) {
+                buffer_.erase(0, bufferOffset_);
+                bufferOffset_ = 0;
             }
-
-            std::string line = buffer_.substr(bufferOffset_, lineBytes);
-            bufferOffset_ = newline + 1;
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            if (line.empty()) {
-                continue;
-            }
-
-            nlohmann::json message;
-            try {
-                message = nlohmann::json::parse(line);
-            } catch (const nlohmann::json::exception& exception) {
-                return fail(std::string("invalid JSONL frame: ") + exception.what(), onError);
-            }
-            // Application dispatch is deliberately outside the parse-error
-            // boundary. Its exceptions belong to the caller, not the byte
-            // stream, and must not poison this framer.
-            onMessage(std::move(message));
         }
+        return accepted;
     }
 
     void JsonLineFramer::reset() {
@@ -96,19 +94,6 @@ namespace ai::openai::codex::protocol {
             onError(std::move(message));
         }
         return false;
-    }
-
-    void JsonLineFramer::compact() {
-        if (bufferOffset_ == 0) {
-            return;
-        }
-        if (bufferOffset_ == buffer_.size()) {
-            buffer_.clear();
-            bufferOffset_ = 0;
-        } else if (bufferOffset_ >= buffer_.size() / 2) {
-            buffer_.erase(0, bufferOffset_);
-            bufferOffset_ = 0;
-        }
     }
 
 } // namespace ai::openai::codex::protocol
