@@ -647,11 +647,14 @@ Agent/model selection options (`--agent`, `--model-provider`, `--model` and the 
 
 | Instance | Role / scope |
 | --- | --- |
+| `codex-bridge-stdio` | Private foreground frontend over inherited descriptors, disabled by default. See [Run a private bridge](../../README.md#run-a-private-bridge-over-stdio). |
 | `codex-bridge` | Private frontend Unix listener; default endpoint described in [First success](../../README.md#first-success) |
 | `codex-bridge-websocket-ipv4`, `codex-bridge-websocket-ipv6` | Frontend HTTP/WebSocket; disabled by default, loopback host defaults |
 | `codex-bridge-wss-ipv4`, `codex-bridge-wss-ipv6` | Frontend TLS HTTP/WebSocket; disabled by default, available with TLS support |
 | `codex-bridge-app-server-unix` | External provider Unix connection when `--app-server-transport unix` is selected |
 | `codex-bridge-app-server-websocket-ipv4`, `codex-bridge-app-server-websocket-ipv6` | External provider network connection for the corresponding transport selection |
+
+The frontend choice is independent of `codex --app-server-transport`. A private parent runs `codex-bridge --daemonize=false`, disables all listening frontends including `codex-bridge --disabled=true` and enables `codex-bridge-stdio --disabled=false`. The `local` section defaults to `--input-fd 0 --output-fd 1 --ownership take`. The other ownership setting is `borrow`. Inspect the descriptor and queue options with `codex-bridge codex-bridge-stdio local --help=exact` and `codex-bridge codex-bridge-stdio connection --help=exact`. Reserve stdout for protocol traffic.
 
 Use each instance's `local` or `remote`, `tls`, `connection` and `socket` sections for binding, peer trust, limits and retries. Do not duplicate transport options in application configuration. `codex-bridge-client` uses `codex-bridge-client-unix` for its private default frontend connection; inspect its own help for compiled alternatives.
 
@@ -803,7 +806,7 @@ codex app-server --listen ws://127.0.0.1:4501
 In terminal 2:
 
 ```sh
-codex-bridge --app-server-transport websocket-ipv4 \
+codex-bridge codex --app-server-transport websocket-ipv4 \
   codex-bridge-app-server-websocket-ipv4 remote --host 127.0.0.1 --port 4501
 ```
 
