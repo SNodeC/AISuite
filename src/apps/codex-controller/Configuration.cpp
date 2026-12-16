@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#include "apps/codex-bridge-client/Configuration.h"
+#include "apps/codex-controller/Configuration.h"
 
 #include "ai/openai/codex/protocol/RuntimePaths.h"
 #include "utils/Config.h"
@@ -11,12 +11,17 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <string>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     Configuration::Configuration(utils::SubCommand* parent)
         : utils::SubCommand(parent, this, "Applications") {
+        instructions_ = setConfigurable(
+            addOption("--instructions-file", "Local UTF-8 Markdown for new conversations only", "PATH", std::string{}, CLI::Validator{}),
+            true);
         events_ = setConfigurable(
             addFlag("--events", "Start authorized observation handling and remain running at EOF", "", CLI::Validator{}), true);
         thread_ =
@@ -75,6 +80,40 @@ namespace apps::codex_bridge_client {
     }
 
     Configuration::~Configuration() = default;
+
+    std::string Configuration::instructions(std::string& error) const {
+        std::string text;
+        const auto path = instructions_->as<std::string>();
+        if (!path.empty() || instructions_->count()) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            if (ec || !std::filesystem::is_regular_file(path, ec)) {
+                error = "expected a readable regular file";
+            } else if (size > maximumFrameBytes() || size > text.max_size()) {
+                error = "exceeds the bridge frame limit";
+            } else {
+                std::ifstream file(path, std::ios::binary);
+                text.resize(size);
+                if (!file.read(text.data(), static_cast<std::streamsize>(size)) || file.peek() != EOF || file.bad()) {
+                    error = "could not read a stable file";
+                } else if (text.find_first_not_of(" \t\r\n\f\v") == std::string::npos || text.find('\0') != std::string::npos) {
+                    error = "expected nonempty Markdown without NUL bytes";
+                } else {
+                    try {
+                        if (nlohmann::json(text).dump().size() > maximumFrameBytes()) {
+                            error = "encoded text exceeds the bridge frame limit";
+                        }
+                    } catch (const nlohmann::json::type_error&) {
+                        error = "expected UTF-8 Markdown";
+                    }
+                }
+            }
+            if (!error.empty()) {
+                error = "--instructions-file " + path + ": " + error;
+            }
+        }
+        return text;
+    }
 
     bool Configuration::events() const {
         return events_->as<bool>();
@@ -139,4 +178,4 @@ namespace apps::codex_bridge_client {
         return webSocketEndpoint_->as<std::string>();
     }
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller

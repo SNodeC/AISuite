@@ -253,18 +253,18 @@ namespace ai::openai::codex::frontend::client {
             "websocket",
             [](bool initiated) {
                 if (!initiated) {
-                    std::clog << "codex-bridge-client: WebSocket upgrade could not be initiated\n";
+                    std::clog << "codex-frontend: WebSocket upgrade could not be initiated\n";
                 }
             },
             [this](const auto&, const auto& response, bool success) {
                 upgradeCommitted_ = success && response->get("upgrade") == "websocket" &&
                     response->get("sec-websocket-protocol") == "codex";
                 if (!upgradeCommitted_) {
-                    std::clog << "codex-bridge-client: WebSocket upgrade rejected\n";
+                    std::clog << "codex-frontend: WebSocket upgrade rejected\n";
                 }
             },
             [](const auto&, const std::string& reason) {
-                std::clog << "codex-bridge-client: WebSocket HTTP error=" << reason << '\n';
+                std::clog << "codex-frontend: WebSocket HTTP error=" << reason << '\n';
             });
     }
 
@@ -272,7 +272,7 @@ namespace ai::openai::codex::frontend::client {
         const std::shared_ptr<web::http::client::MasterRequest>& request) noexcept {
         static_cast<void>(request);
         if (!std::exchange(upgradeCommitted_, false) && active_ == nullptr) {
-            std::clog << "codex-bridge-client: HTTP transport disconnected before WebSocket activation\n";
+            std::clog << "codex-frontend: HTTP transport disconnected before WebSocket activation\n";
         }
     }
 

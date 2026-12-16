@@ -44,7 +44,7 @@ namespace ai::openai::codex::frontend::client {
                 sendToPeer(frame);
                 accepted = getTotalQueued() - queued == frame.size();
             } catch (const std::exception& exception) {
-                std::clog << "codex-bridge-client: stream send failed reason=" << exception.what() << '\n';
+                std::clog << "codex-frontend: stream send failed reason=" << exception.what() << '\n';
             }
         }
         return accepted;
@@ -55,7 +55,7 @@ namespace ai::openai::codex::frontend::client {
             return;
         }
         disconnecting_ = true;
-        std::clog << "codex-bridge-client: closing stream reason=" << reason << '\n';
+        std::clog << "codex-frontend: closing stream reason=" << reason << '\n';
         try {
             core::socket::stream::SocketContext::close();
         } catch (...) {

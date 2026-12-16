@@ -178,7 +178,7 @@ add_subdirectory(src/ai/openai/codex)
 
 if(AISUITE_BUILD_APPS)
     add_subdirectory(src/apps/codex-bridge)
-    add_subdirectory(src/apps/codex-bridge-client)
+    add_subdirectory(src/apps/codex-controller)
 endif()
 
 if(AISUITE_BUILD_CODEX_TESTS)

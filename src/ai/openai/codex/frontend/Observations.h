@@ -41,6 +41,8 @@ namespace ai::openai::codex::frontend {
         ~Observations();
         void onChange(agent::ObservationReceiver receiver);
         void enable(agent::ObservationBinding binding, McpSource source);
+        void enable(agent::ObservationBinding binding, McpSource source, std::string developerInstructions);
+        bool specialized() const;
         void suspend();
         void resume();
         void disable();
@@ -49,7 +51,12 @@ namespace ai::openai::codex::frontend {
     private:
         friend class CodexBridge;
         explicit Observations(CodexBridge& sdk);
-        void bind(agent::ObservationBinding binding, std::shared_ptr<McpSource> source);
+        struct Reception : McpSource {
+            std::string instructions;
+            bool specialized = false;
+        };
+        void bind(agent::ObservationBinding binding, std::shared_ptr<Reception> source);
+        bool created(const std::string& id);
         void invalidate(std::string reason, bool disabled = false);
         void refuse(std::string reason);
         void changed(const agent::Observation* observation = nullptr);
@@ -78,11 +85,11 @@ namespace ai::openai::codex::frontend {
 
         CodexBridge& sdk_;
         agent::ObservationStatus status_;
-        std::shared_ptr<McpSource> source_;
+        std::shared_ptr<Reception> source_;
         std::shared_ptr<agent::ObservationReceiver> receiver_;
         std::uint64_t epoch_ = 0;
         std::uint64_t generation_ = 0;
-        enum class Pending { None, Request, Creation };
+        enum class Pending { None, Request, Creation, Unresolved };
         Pending pending_ = Pending::None;
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;

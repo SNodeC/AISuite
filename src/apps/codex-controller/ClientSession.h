@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#ifndef APPS_CODEX_BRIDGE_CLIENT_CLIENTSESSION_H
-#define APPS_CODEX_BRIDGE_CLIENT_CLIENTSESSION_H
+#ifndef APPS_CODEX_CONTROLLER_CLIENTSESSION_H
+#define APPS_CODEX_CONTROLLER_CLIENTSESSION_H
 
-#include "apps/codex-bridge-client/CommandParser.h"
+#include "apps/codex-controller/CommandParser.h"
 
 #include <functional>
 #include <string>
@@ -14,7 +14,7 @@ namespace ai::openai::codex::frontend {
     class CodexBridge;
 }
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     class Presenter;
     class Configuration;
@@ -30,7 +30,7 @@ namespace apps::codex_bridge_client {
         ~ClientSession();
         bool failed() const;
         bool starting() const;
-        void startupFailure(std::string message);
+        void fail(std::string message);
         void execute(ParsedCommand command);
 
     private:
@@ -42,7 +42,11 @@ namespace apps::codex_bridge_client {
         }
 
         void reportSdkError(std::string message);
-        void startNew(NewCommand command);
+        void prompt(PromptCommand command);
+        void skills(std::string cwd, PromptCommand command);
+        void submit(PromptCommand command, std::string path = {}, std::string workspace = {});
+        bool current(std::uint64_t grant);
+        std::uint64_t grant_ = 0;
         void startup(const nlohmann::json& message);
         void ready();
         nlohmann::json eventReport() const;
@@ -58,6 +62,6 @@ namespace apps::codex_bridge_client {
         std::function<void()> quit_;
     };
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller
 
 #endif

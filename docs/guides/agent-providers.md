@@ -49,10 +49,10 @@ Recompile and relink existing SDK consumers with headers and libraries from the 
 
 ## External observations
 
-Use one authorized `codex-bridge-client` and one MQTTMCP consumer for an application. The installed `codex-mqtt-run` script starts and supervises the client, the existing bridge and an independently configured HTTP or HTTPS MQTTMCP. The broker runs separately. The bridge owns the configured app-server transport and routes requests, responses, notifications and approvals. It keeps no event binding, conversation cache or turn scheduler. MQTTMCP runs independently of AISuite. The model never has to poll it.
+Use one authorized `codex-controller` and one MQTTMCP consumer for an application. The installed `codex-mqtt-run` script starts and supervises the client, the existing bridge and an independently configured HTTP or HTTPS MQTTMCP. The broker runs separately. The bridge owns the configured app-server transport and routes requests, responses, notifications and approvals. It keeps no event binding, conversation cache or turn scheduler. MQTTMCP runs independently of AISuite. The model never has to poll it.
 
 ```text
-codex-bridge-client (AISuite observation handling)
+codex-controller (AISuite observation handling)
     ↕ private bridge connection
 codex-bridge
     ↕ existing app-server transport
@@ -64,6 +64,8 @@ independent broker
 ```
 
 `codex-manager` and CodexUI remain generic. CodexUI can connect to the bridge as an observer or explicitly take available control for ordinary work. It has no observation binding or automatic reception controls.
+
+The [controller guide](codex-controller.md) covers the private bridge option, CLI migration and instructions for fresh conversations. A selected procedure is separate from the MCP source and its grants.
 
 ### Shared contract
 
@@ -142,8 +144,9 @@ A submission acknowledgement identifies the turn. A matching terminal notificati
 
 ### Limits and trust
 
-| `codex-client` option | Default | Range or constraint |
+| `codex-controller` option | Default | Range or constraint |
 | --- | --- | --- |
+| `--instructions-file` | unset | Read a local UTF-8 Markdown procedure once per fresh conversation |
 | `--event-thread` | unset | Exact ID or explicit `new` |
 | `--event-workspace` | unset | Required existing absolute directory for `new`. Ignored for an exact ID. |
 | `--event-server` | unset | Registered MCP server |
@@ -163,7 +166,7 @@ Disable, suspension, controller release or transfer, provider replacement, threa
 
 ### Unattended example
 
-Use Linux with Bash 5.1 or later, `flock`, coreutils, `grep`, `curl`, OpenSSL for this example and the matching `mqttmcp`, `mqttcli`, `codex`, `codex-bridge`, `codex-bridge-client` and `codex-mqtt-run` on PATH. The launcher installs alongside the client. Use an existing isolated broker on loopback port 18883, a free loopback port 3337 and a fresh, short private path. Run these commands in Bash from a writable private project directory. Keep tracing off. Use an isolated home and your own authorized provider setup for inference. This example starts in display mode.
+Use Linux with Bash 5.1 or later, `flock`, coreutils, `grep`, `curl`, OpenSSL for this example and the matching `mqttmcp`, `mqttcli`, `codex`, `codex-bridge`, `codex-controller` and `codex-mqtt-run` on PATH. The launcher installs alongside the client. Use an existing isolated broker on loopback port 18883, a free loopback port 3337 and a fresh, short private path. Run these commands in Bash from a writable private project directory. Keep tracing off. Use an isolated home and your own authorized provider setup for inference. This example starts in display mode.
 
 ```bash
 set +x
@@ -194,7 +197,7 @@ save_config mqttmcp mqttmcp.conf in-mqtt remote --host 127.0.0.1 --port 18883 \
     mcp-http local --host 127.0.0.1 --port 3337
 save_config codex-bridge bridge.conf codex --codex-home "$profile/codex" \
     --app-server-executable "$(command -v codex)" --bridge-first-frontend-controller=false
-save_config codex-bridge-client client.conf codex-client --json --events \
+save_config codex-controller client.conf codex-controller --json --events \
     --event-server mqtt --event-topic demo/in --event-thread new --event-workspace "$workspace" \
     --event-policy display --event-wait-ms 2000 --event-interval-ms 1000
 codex-mqtt-run "$profile" http://127.0.0.1:3337/mcp &

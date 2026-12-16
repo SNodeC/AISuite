@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#ifndef APPS_CODEX_BRIDGE_CLIENT_STDINREADER_H
-#define APPS_CODEX_BRIDGE_CLIENT_STDINREADER_H
+#ifndef APPS_CODEX_CONTROLLER_STDINREADER_H
+#define APPS_CODEX_CONTROLLER_STDINREADER_H
 
 #include "core/eventreceiver/ReadEventReceiver.h"
 
@@ -12,7 +12,7 @@
 #include <memory>
 #include <string>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     class StdinReader final : private core::eventreceiver::ReadEventReceiver {
     public:
@@ -57,6 +57,6 @@ namespace apps::codex_bridge_client {
         std::string buffered_;
     };
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller
 
 #endif

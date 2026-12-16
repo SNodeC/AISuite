@@ -2,15 +2,15 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#ifndef APPS_CODEX_BRIDGE_CLIENT_PRESENTER_H
-#define APPS_CODEX_BRIDGE_CLIENT_PRESENTER_H
+#ifndef APPS_CODEX_CONTROLLER_PRESENTER_H
+#define APPS_CODEX_CONTROLLER_PRESENTER_H
 
 #include <iosfwd>
 #include <string_view>
 
 #include <nlohmann/json_fwd.hpp>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     enum class OutputMode { Human, Json };
 
@@ -39,6 +39,6 @@ namespace apps::codex_bridge_client {
         bool watching_ = true;
     };
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller
 
 #endif

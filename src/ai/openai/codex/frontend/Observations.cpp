@@ -46,7 +46,7 @@ namespace ai::openai::codex::frontend {
                 (*receiver)(snapshot, observation);
             }
         } catch (...) {
-            std::clog << "codex-bridge-client: observation callback failed\n";
+            std::clog << "codex-frontend: observation callback failed\n";
         }
     }
 
@@ -102,10 +102,30 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::enable(agent::ObservationBinding binding, McpSource source) {
-        bind(std::move(binding), std::make_shared<McpSource>(std::move(source)));
+        enable(std::move(binding), std::move(source), {});
     }
 
-    void Observations::bind(agent::ObservationBinding binding, std::shared_ptr<McpSource> source) {
+    void Observations::enable(agent::ObservationBinding binding, McpSource source, std::string developerInstructions) {
+        bind(std::move(binding), std::make_shared<Reception>(Reception{std::move(source), std::move(developerInstructions)}));
+    }
+
+    bool Observations::specialized() const {
+        return source_ && source_->specialized;
+    }
+
+    bool Observations::created(const std::string& id) {
+        const bool known = !id.empty() && id != "new";
+        if (known) {
+            status_.binding.conversation = id;
+            source_->specialized = !source_->instructions.empty();
+            source_->instructions = {};
+        } else {
+            pending_ = Pending::Unresolved;
+        }
+        return known;
+    }
+
+    void Observations::bind(agent::ObservationBinding binding, std::shared_ptr<Reception> source) {
         // The retiring receiver may synchronously replace or disarm the binding.
         const auto next = epoch_ + 1;
         if (status_.active()) {
@@ -114,16 +134,26 @@ namespace ai::openai::codex::frontend {
             ++epoch_;
         }
         if (epoch_ == next) {
-            // Reuse an admitted creation only for the same workspace and creation intent.
-            if (pending_ == Pending::Creation && (binding.conversation != "new" || binding.workspace != status_.binding.workspace)) {
+            const bool creating = binding.conversation == "new";
+            if (pending_ == Pending::Creation &&
+                (!creating || binding.workspace != status_.binding.workspace || source->instructions != source_->instructions)) {
                 pending_ = Pending::Request;
+            }
+            if (!creating) {
+                if (pending_ == Pending::Unresolved) {
+                    pending_ = Pending::None;
+                }
+                source->specialized = binding.conversation == status_.binding.conversation && specialized();
+                source->instructions = {};
             }
             generation_ = sdk_.providerGeneration();
             status_.binding = std::move(binding);
             source_ = std::move(source);
             status_.state = pending_ != Pending::None ? "draining" : "checking";
             status_.reason.clear();
-            if (status_.binding.conversation == "new" && !status_.binding.workspace.starts_with('/')) {
+            if (pending_ == Pending::Unresolved) {
+                refuse("creation unresolved, reconcile the thread ID before re-enabling");
+            } else if (creating && !status_.binding.workspace.starts_with('/')) {
                 refuse("new conversation requires a separate absolute workspace");
             } else if (!status_.binding.valid() || source_->server.empty() || source_->operation.empty() ||
                        !source_->arguments.is_object() || !source_->classify || !source_->decode) {
@@ -153,6 +183,9 @@ namespace ai::openai::codex::frontend {
                     if ((consuming || creation || submission) && lost) {
                         ++status_.uncertain;
                     }
+                    if (creation && lost && pending == Pending::Creation) {
+                        pending_ = Pending::Unresolved;
+                    }
                     const bool current = epoch == epoch_ && authorized();
                     // A submitted operation can settle after revocation. Only its grant may rearm.
                     if (std::is_same_v<Operation, ThreadInjectItems> && response) {
@@ -164,10 +197,8 @@ namespace ai::openai::codex::frontend {
                         // A disarmed creation still has an identity. Never silently retry it on resume.
                         if constexpr (creation) {
                             if (pending == Pending::Creation) {
-                                const auto id = response ? response.thread().id().value_or("") : "";
-                                if (!id.empty() && id != "new") {
-                                    status_.binding.conversation = id;
-                                } else if (authorized()) {
+                                const bool known = response && created(response.thread().id().value_or(""));
+                                if (!known && authorized()) {
                                     refuse("creation unresolved");
                                 }
                             }
@@ -201,6 +232,7 @@ namespace ai::openai::codex::frontend {
                         } catch (...) {
                             if (epoch == epoch_ && authorized()) {
                                 if constexpr (creation) {
+                                    pending_ = Pending::Unresolved;
                                     ++status_.uncertain;
                                 }
                                 refuse("invalid observation response");
@@ -218,9 +250,12 @@ namespace ai::openai::codex::frontend {
         changed();
         const auto& b = status_.binding;
         if (epoch == epoch_ && b.conversation == "new") {
-            request<ThreadStart>({{"cwd", b.workspace}}, [this](const Json& result) {
-                status_.binding.conversation = result.at("thread").at("id").get<std::string>();
-                if (!status_.binding.valid() || status_.binding.conversation == "new") {
+            Json params{{"cwd", b.workspace}};
+            if (!source_->instructions.empty()) {
+                params["developerInstructions"] = source_->instructions;
+            }
+            request<ThreadStart>(std::move(params), [this](const Json& result) {
+                if (!created(result.at("thread").at("id").get<std::string>()) || !status_.binding.valid()) {
                     refuse("missing conversation");
                 } else {
                     discover();

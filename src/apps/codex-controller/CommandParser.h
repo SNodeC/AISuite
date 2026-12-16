@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#ifndef APPS_CODEX_BRIDGE_CLIENT_COMMANDPARSER_H
-#define APPS_CODEX_BRIDGE_CLIENT_COMMANDPARSER_H
+#ifndef APPS_CODEX_CONTROLLER_COMMANDPARSER_H
+#define APPS_CODEX_CONTROLLER_COMMANDPARSER_H
 
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
@@ -14,32 +14,51 @@
 #include <string_view>
 #include <variant>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     struct NoopCommand {};
     struct HelpCommand {};
     struct QuitCommand {};
     struct ReconnectCommand {};
-    struct WatchCommand { bool enabled = true; };
+    struct WatchCommand {
+        bool enabled = true;
+    };
     struct SnapshotCommand {};
-    struct ReplayCommand { std::uint64_t sequence = 0; };
+    struct ReplayCommand {
+        std::uint64_t sequence = 0;
+    };
     struct EventsCommand {
         std::string action;
     };
     struct ControllerAcquireCommand {};
     struct ControllerReleaseCommand {};
-    struct ThreadListCommand { ai::openai::codex::generated::v2::ThreadListParams parameters; };
-    struct ThreadStartCommand { ai::openai::codex::generated::v2::ThreadStartParams parameters; };
-    struct ThreadResumeCommand { ai::openai::codex::generated::v2::ThreadResumeParams parameters; };
-    struct ThreadReadCommand { ai::openai::codex::generated::v2::ThreadReadParams parameters; };
-    struct TurnStartCommand { ai::openai::codex::generated::v2::TurnStartParams parameters; };
-    struct TurnInterruptCommand { ai::openai::codex::generated::v2::TurnInterruptParams parameters; };
-    struct RawCommand { nlohmann::json message; };
-    struct NewCommand {
-        ai::openai::codex::generated::v2::ThreadStartParams options;
-        std::string prompt;
+    struct ThreadListCommand {
+        ai::openai::codex::generated::v2::ThreadListParams parameters;
     };
-    struct CommandParseError { std::string message; };
+    struct ThreadResumeCommand {
+        ai::openai::codex::generated::v2::ThreadResumeParams parameters;
+    };
+    struct ThreadReadCommand {
+        ai::openai::codex::generated::v2::ThreadReadParams parameters;
+    };
+    struct TurnInterruptCommand {
+        ai::openai::codex::generated::v2::TurnInterruptParams parameters;
+    };
+    struct RawCommand {
+        nlohmann::json message;
+    };
+    struct SkillsCommand {
+        std::string cwd;
+    };
+    struct PromptCommand {
+        std::string threadId;
+        std::string prompt;
+        std::string skill;
+        nlohmann::json options = nlohmann::json::object();
+    };
+    struct CommandParseError {
+        std::string message;
+    };
 
     using ParsedCommand = std::variant<NoopCommand,
                                        HelpCommand,
@@ -52,13 +71,12 @@ namespace apps::codex_bridge_client {
                                        ControllerAcquireCommand,
                                        ControllerReleaseCommand,
                                        ThreadListCommand,
-                                       ThreadStartCommand,
                                        ThreadResumeCommand,
                                        ThreadReadCommand,
-                                       TurnStartCommand,
                                        TurnInterruptCommand,
                                        RawCommand,
-                                       NewCommand,
+                                       SkillsCommand,
+                                       PromptCommand,
                                        CommandParseError>;
 
     class CommandParser {
@@ -67,6 +85,6 @@ namespace apps::codex_bridge_client {
         static std::string helpText();
     };
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller
 
 #endif

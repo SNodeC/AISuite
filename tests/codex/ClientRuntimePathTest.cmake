@@ -61,7 +61,7 @@ check_path(
 check_path(
     "XDG_RUNTIME_DIR=${TEST_DIRECTORY}/private"
     "${TEST_DIRECTORY}/private/codex-bridge.sock"
-    codex-client
+    codex-controller
     --events
     --json
     --event-thread
@@ -88,6 +88,6 @@ check_path("XDG_RUNTIME_DIR=${TEST_DIRECTORY}/missing" "${fallback}")
 check_path("XDG_RUNTIME_DIR=${TEST_DIRECTORY}/public" "${fallback}")
 check_path(
     "XDG_RUNTIME_DIR=${TEST_DIRECTORY}/private"
-    "${TEST_DIRECTORY}/explicit.sock" codex-bridge-client-unix remote
+    "${TEST_DIRECTORY}/explicit.sock" codex-controller-unix remote
     --sun-path "${TEST_DIRECTORY}/explicit.sock"
 )

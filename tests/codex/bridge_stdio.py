@@ -96,6 +96,76 @@ class BridgeStdio(unittest.TestCase):
         for line in self.stream:
             self.assertIn("kind", json.loads(line))
 
+    def controller(self, *args):
+        program = self.root / """owned bridge's "quoted" $name"""
+        program.symlink_to(sys.argv[1])
+        child = [str(program), "--config-file", "/dev/null", "--daemonize=false", *self.options]
+        return [sys.argv[3], "--config-file", "/dev/null", "codex-controller", "--json", *args,
+                "codex-controller-unix", "--disabled=true", "codex-controller-stdio", "--disabled=false",
+                "remote", "--exec", " ".join(json.dumps(arg) for arg in child)]
+
+    def hierarchy(self):
+        self.connected(self.child.stdout)
+        ids = []
+        pid = self.child.pid
+        for exe in (sys.argv[1], self.provider):
+            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+            self.assertEqual(len(children), 1)
+            pid = int(children[0])
+            self.assertTrue(Path(f"/proc/{pid}/exe").samefile(exe))
+            ids.append(pid)
+        self.child.stdin.write(b"threads\n")
+        response = self.read(kind="appserver")["payload"]
+        self.assertEqual(response["result"]["wire"], "stdio-jsonl")
+        return ids
+
+    def test_controller_reconnect_quit(self):
+        self.launch(self.controller())
+        first = self.hierarchy()
+        self.child.stdin.write(b"reconnect\n")
+        second = self.hierarchy()
+        self.assertTrue(set(first).isdisjoint(second))
+        for pid in first:
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.child.stdin.write(b"quit\n")
+        self.assertEqual(self.child.wait(timeout=8), 0, self.diagnostics())
+        for pid in second:
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_controller_interactive_eof(self):
+        self.launch(self.controller())
+        ids = self.hierarchy()
+        self.child.stdin.close()
+        self.assertEqual(self.child.wait(timeout=8), 0, self.diagnostics())
+        for pid in ids:
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_controller_failed_exec(self):
+        argv = self.controller()
+        argv[-1] = str(self.root / "missing")
+        self.launch(argv)
+        self.assertEqual(self.child.wait(timeout=8), 1, self.diagnostics())
+        self.assertIn(b"private bridge", self.child.stdout.read())
+
+    def test_controller_unexpected_exit(self):
+        self.launch(self.controller())
+        bridge, _ = self.hierarchy()
+        os.kill(bridge, signal.SIGTERM)
+        self.assertEqual(self.child.wait(timeout=8), 1, self.diagnostics())
+        self.assertIn(b"private bridge", self.child.stdout.read())
+
+    def test_controller_private_config(self):
+        argv = self.controller()
+        cfg = self.root / "private controller.conf"
+        result = subprocess.run([argv[0], "--write-config", str(cfg), *argv[3:]], env=self.env, cwd=self.root,
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("codex-controller-stdio.remote.exec", cfg.read_text())
+        self.launch([argv[0], "--config-file", str(cfg)])
+        self.hierarchy()
+        self.child.stdin.write(b"quit\n")
+        self.assertEqual(self.child.wait(timeout=8), 0, self.diagnostics())
+
     def test_command_line(self):
         self.launch(self.base + ["--log-level", "6"] + self.options)
         self.ready(self.child.stdout)
@@ -181,17 +251,17 @@ class BridgeStdio(unittest.TestCase):
                 self.stopped()
             self.assertEqual(self.child.stdout.read(), b"")
 
-    @unittest.skipUnless(len(sys.argv) > 3 and sys.argv[3], "WebSocket support disabled")
+    @unittest.skipUnless(len(sys.argv) > 4 and sys.argv[4], "WebSocket support disabled")
     def test_external_provider(self):
         self.external("provider.sock")
 
-    @unittest.skipUnless(len(sys.argv) > 3 and sys.argv[3], "WebSocket support disabled")
+    @unittest.skipUnless(len(sys.argv) > 4 and sys.argv[4], "WebSocket support disabled")
     def test_external_initialization_loss(self):
         self.external("retry.sock")
 
     def external(self, name):
         path = str(self.root / name)
-        peer = subprocess.Popen([sys.argv[3], "unix", path, "--serve"], env=self.env, cwd=self.root,
+        peer = subprocess.Popen([sys.argv[4], "unix", path, "--serve"], env=self.env, cwd=self.root,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         self.addCleanup(self.close, peer)
         self.assertTrue(select.select([peer.stdout], [], [], 4)[0])

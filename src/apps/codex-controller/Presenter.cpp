@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#include "apps/codex-bridge-client/Presenter.h"
+#include "apps/codex-controller/Presenter.h"
 
 #include "ai/openai/codex/protocol/Envelope.h"
 
@@ -12,7 +12,7 @@
 #include <optional>
 #include <string>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     Presenter::Presenter(OutputMode mode)
         : Presenter(mode, std::cout, std::cerr) {
@@ -95,4 +95,4 @@ namespace apps::codex_bridge_client {
         *output_ << message.dump() << '\n' << std::flush;
     }
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller

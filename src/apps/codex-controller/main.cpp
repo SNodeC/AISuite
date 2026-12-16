@@ -9,14 +9,16 @@
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
 #include "ai/openai/codex/frontend/client/WebSocketClient.h"
 #endif
-#include "apps/codex-bridge-client/ClientSession.h"
-#include "apps/codex-bridge-client/CommandParser.h"
-#include "apps/codex-bridge-client/Configuration.h"
-#include "apps/codex-bridge-client/Presenter.h"
-#include "apps/codex-bridge-client/StdinReader.h"
+#include "apps/codex-controller/ClientSession.h"
+#include "apps/codex-controller/CommandParser.h"
+#include "apps/codex-controller/Configuration.h"
+#include "apps/codex-controller/Presenter.h"
+#include "apps/codex-controller/StdinReader.h"
 #include "core/SNodeC.h"
+
 #include <net/in/stream/legacy/SocketClient.h>
 #include <net/in6/stream/legacy/SocketClient.h>
+#include <net/stdio/stream/Client.h>
 #include <net/un/stream/legacy/SocketClient.h>
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
 #include <net/in/stream/tls/SocketClient.h>
@@ -31,7 +33,9 @@
 #include <cstddef>
 #include <exception>
 #include <iostream>
+#include <sys/wait.h>
 #include <utility>
+#include <variant>
 
 namespace web::http::client {
     class MasterRequest;
@@ -44,19 +48,17 @@ namespace {
         client.getConfig()->Instance::setDisabled(disabled);
         client.getConfig()->Connection::setReadTimeout(utils::Timeval({0, 0}));
         client.getConfig()->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-        client.getConfig()->Connection::setMaximumWriteQueueBytes(
-            apps::codex_bridge_client::DefaultMaximumWriteQueueBytes);
+        client.getConfig()->Connection::setMaximumWriteQueueBytes(apps::codex_controller::DefaultMaximumWriteQueueBytes);
     }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
-    namespace app = apps::codex_bridge_client;
+    namespace app = apps::codex_controller;
     namespace frontend = ai::openai::codex::frontend;
     namespace client = ai::openai::codex::frontend::client;
 
-    app::Configuration* const configuration =
-        utils::Config::configRoot.newSubCommand<app::Configuration>();
+    app::Configuration* const configuration = utils::Config::configRoot.newSubCommand<app::Configuration>();
     core::SNodeC::init(argc, argv);
 
     int result = 1;
@@ -78,15 +80,21 @@ int main(int argc, char* argv[]) {
 
         client::ClientConnection connection(
             sdk,
-            client::ClientConnectionCallbacks{
-                .onConnected = [&] {
-                    presenter.connected(activeTransport);
-                    if (presenter.outputMode() == app::OutputMode::Human) {
-                        presenter.localMessage("enter 'help' for commands");
-                    }
-                },
-                .onDisconnected = [&] { presenter.disconnected(); },
-                .onFailure = [&](std::string reason) { presenter.error(reason); }});
+            client::ClientConnectionCallbacks{.onConnected =
+                                                  [&] {
+                                                      presenter.connected(activeTransport);
+                                                      if (presenter.outputMode() == app::OutputMode::Human) {
+                                                          presenter.localMessage("enter 'help' for commands");
+                                                      }
+                                                  },
+                                              .onDisconnected =
+                                                  [&] {
+                                                      presenter.disconnected();
+                                                  },
+                                              .onFailure =
+                                                  [&](std::string reason) {
+                                                      presenter.error(reason);
+                                                  }});
 
         app::ClientSession session(
             sdk,
@@ -109,74 +117,75 @@ int main(int argc, char* argv[]) {
         using StreamFactory = client::StreamSocketContextFactory;
 
         net::un::stream::legacy::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> unixClient(
-            "codex-bridge-client-unix", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-unix", connection, std::size_t(maximumFrameBytes));
         unixClient.getConfig()->Remote::setSunPath(ai::openai::codex::protocol::defaultFrontendSocketPath());
-        unixClient.getConfig()->Connection::setReadTimeout(utils::Timeval({0, 0}));
-        unixClient.getConfig()->Connection::setWriteTimeout(utils::Timeval({0, 0}));
-        unixClient.getConfig()->Connection::setMaximumWriteQueueBytes(app::DefaultMaximumWriteQueueBytes);
+        configureStreamClient(unixClient, false);
+
+        net::stdio::stream::Client<StreamFactory, client::ClientConnection&, std::size_t> stdioClient(
+            "codex-controller-stdio", connection, std::size_t(maximumFrameBytes));
+        configureStreamClient(stdioClient, true);
+        decltype(stdioClient)::FlowHandle stdioFlow;
 
         net::in::stream::legacy::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> ipv4Client(
-            "codex-bridge-client-ipv4", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-ipv4", connection, std::size_t(maximumFrameBytes));
         configureStreamClient(ipv4Client, true);
         ipv4Client.getConfig()->Remote::setHost("127.0.0.1");
 
         net::in6::stream::legacy::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> ipv6Client(
-            "codex-bridge-client-ipv6", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-ipv6", connection, std::size_t(maximumFrameBytes));
         configureStreamClient(ipv6Client, true);
         ipv6Client.getConfig()->Remote::setHost("::1");
 
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
         net::in::stream::tls::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> tlsIpv4Client(
-            "codex-bridge-client-tls-ipv4", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-tls-ipv4", connection, std::size_t(maximumFrameBytes));
         configureStreamClient(tlsIpv4Client, true);
         tlsIpv4Client.getConfig()->Remote::setHost("127.0.0.1");
 
         net::in6::stream::tls::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> tlsIpv6Client(
-            "codex-bridge-client-tls-ipv6", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-tls-ipv6", connection, std::size_t(maximumFrameBytes));
         configureStreamClient(tlsIpv6Client, true);
         tlsIpv6Client.getConfig()->Remote::setHost("::1");
 #endif
 
 #if defined(AISUITE_CODEX_FRONTEND_RFCOMM)
         net::rc::stream::legacy::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> rfcommClient(
-            "codex-bridge-client-rfcomm", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-rfcomm", connection, std::size_t(maximumFrameBytes));
         configureStreamClient(rfcommClient, true);
 
         net::rc::stream::tls::SocketClient<StreamFactory, client::ClientConnection&, std::size_t> rfcommTlsClient(
-            "codex-bridge-client-rfcomm-tls", connection, std::size_t(maximumFrameBytes));
+            "codex-controller-rfcomm-tls", connection, std::size_t(maximumFrameBytes));
         configureStreamClient(rfcommTlsClient, true);
 #endif
 
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
         client::linkWebSocketClient();
         auto webSocketBinding = std::make_shared<client::WebSocketBinding>(connection, maximumFrameBytes);
-        const auto beginWebSocket = [webSocketBinding, configuration](
-                                        const std::shared_ptr<web::http::client::MasterRequest>& request) {
+        const auto beginWebSocket = [webSocketBinding, configuration](const std::shared_ptr<web::http::client::MasterRequest>& request) {
             webSocketBinding->beginUpgrade(request, configuration->webSocketEndpoint());
         };
-        const auto endWebSocket = [webSocketBinding](
-                                      const std::shared_ptr<web::http::client::MasterRequest>& request) {
+        const auto endWebSocket = [webSocketBinding](const std::shared_ptr<web::http::client::MasterRequest>& request) {
             webSocketBinding->httpDisconnected(request);
         };
 
         client::WebSocketHttpClient<net::in::stream::legacy::SocketClient> webSocketIpv4Client(
-            "codex-bridge-client-websocket-ipv4", beginWebSocket, endWebSocket, webSocketBinding);
+            "codex-controller-websocket-ipv4", beginWebSocket, endWebSocket, webSocketBinding);
         configureStreamClient(webSocketIpv4Client, true);
         webSocketIpv4Client.getConfig()->Remote::setHost("127.0.0.1");
 
         client::WebSocketHttpClient<net::in6::stream::legacy::SocketClient> webSocketIpv6Client(
-            "codex-bridge-client-websocket-ipv6", beginWebSocket, endWebSocket, webSocketBinding);
+            "codex-controller-websocket-ipv6", beginWebSocket, endWebSocket, webSocketBinding);
         configureStreamClient(webSocketIpv6Client, true);
         webSocketIpv6Client.getConfig()->Remote::setHost("::1");
 
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
         client::WebSocketHttpClient<net::in::stream::tls::SocketClient> wssIpv4Client(
-            "codex-bridge-client-wss-ipv4", beginWebSocket, endWebSocket, webSocketBinding);
+            "codex-controller-wss-ipv4", beginWebSocket, endWebSocket, webSocketBinding);
         configureStreamClient(wssIpv4Client, true);
         wssIpv4Client.getConfig()->Remote::setHost("127.0.0.1");
 
         client::WebSocketHttpClient<net::in6::stream::tls::SocketClient> wssIpv6Client(
-            "codex-bridge-client-wss-ipv6", beginWebSocket, endWebSocket, webSocketBinding);
+            "codex-controller-wss-ipv6", beginWebSocket, endWebSocket, webSocketBinding);
         configureStreamClient(wssIpv6Client, true);
         wssIpv6Client.getConfig()->Remote::setHost("::1");
 #endif
@@ -201,56 +210,84 @@ int main(int argc, char* argv[]) {
                     selectedFlow->setOnFlowTerminated([&](const auto* flow) {
                         if (eventLoopRunning && !shutdownRequested && !reconnectPending && flow == selectedFlow.get() &&
                             session.starting()) {
-                            session.startupFailure("bridge transport terminated during startup");
+                            session.fail("bridge transport terminated during startup");
                         }
                     });
                 };
             }
         };
 
+        const auto launchBridge = [&] {
+            stdioFlow = stdioClient.launch([&](const auto&, core::socket::State state) {
+                if (state != core::socket::State::OK && !shutdownRequested && !reconnectPending) {
+                    presenter.error("failed to start private bridge: " + state.what());
+                }
+            });
+            // The framework completes after both stream retirement and child reaping.
+            stdioFlow->setOnCompleted([&](const core::socket::stream::stdio::Completion& result) {
+                stdioFlow.reset();
+                if (shutdownRequested) {
+                    core::SNodeC::stop();
+                } else if (reconnectPending) {
+                    core::EventReceiver::atNextTick(continueReconnect);
+                } else {
+                    std::string message = "private bridge terminated unexpectedly";
+                    if (const auto* exit = std::get_if<core::socket::stream::stdio::Exited>(&result.child)) {
+                        if (WIFEXITED(exit->rawWaitStatus)) {
+                            message += " with status " + std::to_string(WEXITSTATUS(exit->rawWaitStatus));
+                        } else if (WIFSIGNALED(exit->rawWaitStatus)) {
+                            message += " on signal " + std::to_string(WTERMSIG(exit->rawWaitStatus));
+                        }
+                    }
+                    session.fail(std::move(message));
+                }
+            });
+        };
         continueReconnect = [&] {
-            if (!eventLoopRunning || shutdownRequested || !reconnectPending) {
-                return;
+            if (eventLoopRunning && !shutdownRequested && reconnectPending && !stdioFlow) {
+                if ((selectedFlow && !selectedFlow->isTerminated()) || connection.attached()) {
+                    core::EventReceiver::atNextTick(continueReconnect);
+                } else {
+                    reconnectPending = false;
+                    connectSelected();
+                }
             }
-            if ((selectedFlow && !selectedFlow->isTerminated()) || connection.attached()) {
-                core::EventReceiver::atNextTick(continueReconnect);
-                return;
-            }
-            reconnectPending = false;
-            connectSelected();
         };
         requestReconnect = [&] {
-            if (!eventLoopRunning || shutdownRequested || !connectSelected || !selectedFlow) {
-                presenter.error("configured frontend transport is unavailable");
-                return;
-            }
             if (reconnectPending) {
                 presenter.error("frontend reconnect is already in progress");
-                return;
+            } else if (!eventLoopRunning || shutdownRequested || (!selectedFlow && !stdioFlow)) {
+                presenter.error("configured frontend transport is unavailable");
+            } else {
+                reconnectPending = true;
+                connection.disconnect("explicit frontend reconnect");
+                if (const auto flow = stdioFlow) {
+                    flow->stop();
+                } else if (selectedFlow) {
+                    static_cast<void>(selectedFlow->terminateFlow());
+                    core::EventReceiver::atNextTick(continueReconnect);
+                }
             }
-            reconnectPending = true;
-            connection.disconnect("explicit frontend reconnect");
-            static_cast<void>(selectedFlow->terminateFlow());
-            core::EventReceiver::atNextTick(continueReconnect);
         };
         requestQuit = [&] {
-            if (shutdownRequested) {
-                return;
-            }
-            shutdownRequested = true;
-            if (sdk.observations().status().active()) {
-                sdk.observations().disable();
-            }
-            reconnectPending = false;
-            if (input != nullptr) {
-                input->stop();
-            }
-            connection.shutdown();
-            if (selectedFlow) {
-                static_cast<void>(selectedFlow->terminateFlow());
-            }
-            if (eventLoopRunning) {
-                core::SNodeC::stop();
+            if (!shutdownRequested) {
+                shutdownRequested = true;
+                reconnectPending = false;
+                if (sdk.observations().status().active()) {
+                    sdk.observations().disable();
+                }
+                if (input != nullptr) {
+                    input->stop();
+                }
+                connection.shutdown();
+                if (selectedFlow) {
+                    static_cast<void>(selectedFlow->terminateFlow());
+                }
+                if (const auto flow = stdioFlow) {
+                    flow->stop();
+                } else if (eventLoopRunning) {
+                    core::SNodeC::stop();
+                }
             }
         };
 
@@ -272,6 +309,11 @@ int main(int argc, char* argv[]) {
 
         eventLoopRunning = true;
         core::EventReceiver::atNextTick([&] {
+            if (!stdioClient.getConfig()->Instance::getDisabled()) {
+                ++enabledCount;
+                activeTransport = "Private bridge (stdio)";
+                connectSelected = launchBridge;
+            }
             selectClient(unixClient, "Unix JSONL");
             selectClient(ipv4Client, "IPv4 JSONL");
             selectClient(ipv6Client, "IPv6 JSONL");
@@ -292,8 +334,7 @@ int main(int argc, char* argv[]) {
 #endif
 #endif
             if (enabledCount != 1) {
-                session.startupFailure("exactly one outgoing bridge transport must be enabled; found " + std::to_string(enabledCount));
-                requestQuit();
+                session.fail("exactly one outgoing bridge transport must be enabled; found " + std::to_string(enabledCount));
             } else {
                 connectSelected();
             }
@@ -314,9 +355,9 @@ int main(int argc, char* argv[]) {
         }
         connection.shutdown();
     } catch (const std::exception& exception) {
-        std::cerr << "codex-bridge-client: " << exception.what() << '\n';
+        std::cerr << "codex-controller: " << exception.what() << '\n';
     } catch (...) {
-        std::cerr << "codex-bridge-client: unexpected fatal error\n";
+        std::cerr << "codex-controller: unexpected fatal error\n";
     }
 
     return result;

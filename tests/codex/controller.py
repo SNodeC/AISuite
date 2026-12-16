@@ -1,4 +1,4 @@
-"""Hold each unattended startup phase at the public Unix JSONL boundary."""
+"""Exercise terminal commands and unattended startup at the public Unix JSONL boundary."""
 import json
 import os
 from pathlib import Path
@@ -19,13 +19,13 @@ class Controller(unittest.TestCase):
         self.runtime.mkdir(mode=0o700)
         self.env = dict(PATH="/usr/bin:/bin", HOME=work.name, TMPDIR=work.name, XDG_RUNTIME_DIR=str(self.runtime),
                         XDG_STATE_HOME=work.name, XDG_CONFIG_HOME=work.name)
-        self.cmd = [sys.argv[1], "--config-file", "/dev/null", "codex-client", "--json"]
+        self.cmd = [sys.argv[1], "--config-file", "/dev/null", "codex-controller", "--json"]
         self.events = ["--events", "--event-server", "mqtt", "--event-topic", "test/in", "--event-thread"]
-        self.transport = ["codex-bridge-client-unix", "socket", "--retry=false", "--reconnect=false"]
+        self.transport = ["codex-controller-unix", "socket", "--retry=false", "--reconnect=false"]
 
     def test_exit(self):
         for args, expected in (([], 0), (self.events + ["alpha"] + self.transport, 1),
-                               (self.events + ["alpha", "codex-bridge-client-unix", "--disabled=true"], 1)):
+                               (self.events + ["alpha", "codex-controller-unix", "--disabled=true"], 1)):
             with self.subTest(args=args):
                 result = subprocess.run(self.cmd + args, env=self.env, cwd=self.root, timeout=5,
                                         stdin=subprocess.DEVNULL, capture_output=True)
@@ -47,7 +47,7 @@ class Controller(unittest.TestCase):
         self.child.stdin.write(value + "\n")
         self.child.stdin.flush()
 
-    def launch(self, thread, *extra):
+    def launch(self, thread=None, *extra, role="controller"):
         listener = socket.socket(socket.AF_UNIX)
         self.addCleanup(listener.close)
         listener.settimeout(4)
@@ -55,7 +55,8 @@ class Controller(unittest.TestCase):
         listener.listen(1)
         self.ready, writer = os.pipe()
         self.addCleanup(os.close, self.ready)
-        self.child = subprocess.Popen(self.cmd + self.events + [thread, "--event-ready-fd", str(writer), *extra],
+        startup = self.events + [thread, "--event-ready-fd", str(writer)] if thread is not None else []
+        self.child = subprocess.Popen(self.cmd + startup + list(extra),
                                       env=self.env, cwd=self.root, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       pass_fds=(writer,))
         os.close(writer)
@@ -65,7 +66,7 @@ class Controller(unittest.TestCase):
         self.peer.settimeout(3)
         self.stream = self.peer.makefile("rb")
         self.addCleanup(self.stream.close)
-        self.send(kind="bridge.connection", event="opened", connectionId="me", role="controller")
+        self.send(kind="bridge.connection", event="opened", connectionId="me", role=role)
         self.assertEqual(json.loads(self.child.stdout.readline())["kind"], "client.connection")
         self.assertEqual(json.loads(self.child.stdout.readline())["kind"], "bridge.connection")
 
@@ -87,6 +88,282 @@ class Controller(unittest.TestCase):
         self.command("raw " + json.dumps({"jsonrpc": "2.0", "id": self.serial, "method": "thread/list", "params": {}}))
         self.read("thread/list")
         self.reply(data=[])
+
+    def test_start_creates_only_the_thread(self):
+        self.launch()
+        self.provider()
+        self.command("start --cwd /provider/project --model example")
+        self.assertEqual(self.read("thread/start"), {"cwd": "/provider/project", "model": "example"})
+        self.reply(thread={"id": "one"})
+        self.barrier()
+
+    def test_prompted_new_preserves_options_and_literal_prompt(self):
+        self.launch()
+        self.provider()
+        self.command("new --cwd /provider/project -- --skill literal -- keep this")
+        self.assertEqual(self.read("thread/start"), {"cwd": "/provider/project"})
+        self.reply(thread={"id": "two"})
+        self.assertEqual(self.read("turn/start"), {
+            "threadId": "two", "input": [{"type": "text", "text": "--skill literal -- keep this"}]})
+        self.reply(turn={"id": "t"})
+        self.barrier()
+
+    def test_turn_preserves_dashes(self):
+        self.launch()
+        self.provider()
+        self.command("turn three --example -- keep  both spaces")
+        self.assertEqual(self.read("turn/start"), {
+            "threadId": "three", "input": [{"type": "text", "text": "--example -- keep  both spaces"}]})
+        self.reply(turn={"id": "t"})
+        self.barrier()
+
+    def test_json_probe_overrides_unattended_configuration(self):
+        config = self.root / "probe with spaces.conf"
+        result = subprocess.run([self.cmd[0], "--write-config", str(config), self.cmd[3], *self.events, "alpha"],
+                                env=self.env, cwd=self.root, timeout=5, capture_output=True)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn(".events=true", config.read_text())
+        self.cmd[2] = str(config)
+        self.launch(None, "--events=false", role="observer")
+        self.send(kind="bridge.controller", controllerConnectionId="other")
+        self.provider()
+        self.barrier()
+        self.command("acquire")
+        self.assertEqual(json.loads(self.stream.readline()), {"kind": "bridge.controller", "action": "claim"})
+        self.send(kind="bridge.controller", controllerConnectionId="me")
+        self.command('raw {"jsonrpc":"2.0","id":91,"method":"account/read","params":{}}')
+        self.assertEqual(self.read("account/read"), {})
+        self.reply(account=None)
+        self.command("release")
+        self.assertEqual(json.loads(self.stream.readline()), {"kind": "bridge.controller", "action": "release"})
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertEqual(self.child.returncode, 0)
+        messages = [json.loads(line) for line in output.splitlines()]
+        self.assertTrue(any(m.get("payload", {}).get("id") == 91 for m in messages))
+        self.assertFalse(any(m["kind"] in ("client.observations", "client.error") for m in messages))
+
+    def procedure(self, content="Review probe α\n"):
+        path = self.root / "procedure's file.md"
+        path.write_text(content)
+        return path
+
+    def test_instructions_at_creation_only(self):
+        path = self.procedure()
+        self.launch(None, "--instructions-file", str(path))
+        self.provider()
+        for i, method in enumerate(["start --model fixture", "new --cwd /same -- ask"]):
+            text = path.read_text()
+            self.command(method)
+            expected = {"cwd": "/same"} if i else {"model": "fixture"}
+            self.assertEqual(self.read("thread/start"), dict(expected, developerInstructions=text))
+            self.reply(thread={"id": str(i)})
+            if i:
+                self.assertEqual(self.read("turn/start"), {"threadId": "1", "input": [{"type": "text", "text": "ask"}]})
+                self.reply(turn={"id": "turn"})
+            self.barrier()
+            self.procedure("Grow plants β")
+        self.command("resume 0")
+        self.assertEqual(self.read("thread/resume"), {"threadId": "0"})
+        self.reply(thread={"id": "0"})
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertNotIn("Review probe", output)
+        self.assertNotIn("Grow plants", output)
+
+    def test_reject_invalid_procedures_before_start(self):
+        path = self.root / "read.md"
+        self.launch(None, "--instructions-file", str(path))
+        self.provider()
+        for text in (None, b"", b"  \n", b"private\x00content", b"private\xff"):
+            if text is not None:
+                path.write_bytes(text)
+            self.command("new -- question")
+            self.barrier()
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        errors = [json.loads(line)["message"] for line in output.splitlines() if '"client.error"' in line]
+        self.assertEqual(len(errors), 5)
+        self.assertTrue(all("--instructions-file" in error and str(path) in error for error in errors))
+        self.assertNotIn("private", output)
+
+    def test_unattended_invalid_instructions_no_reception(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project), "--instructions-file", str(self.root / "absent"))
+        self.provider()
+        self.assertEqual(self.child.wait(timeout=4), 1)
+        self.assertIn("--instructions-file", self.child.stdout.read())
+        self.assertEqual(self.stream.read(), b"")
+        self.assertEqual(os.read(self.ready, 64), b"")
+
+    def test_reenable_preserves_created_thread(self):
+        project = self.root / "project"
+        project.mkdir()
+        path = self.procedure()
+        self.launch("new", "--event-workspace", str(project), "--instructions-file", str(path))
+        self.provider()
+        self.assertEqual(self.read("thread/start"), {"cwd": str(project), "developerInstructions": path.read_text()})
+        self.reply(thread={"id": "saved"})
+        self.assertEqual(self.read("mcpServerStatus/list")["threadId"], "saved")
+        pending = self.request["id"]
+        self.command("events disable")
+        self.barrier()
+        path.write_text("changed")
+        self.command("events enable")
+        self.barrier()
+        self.send(kind="appserver", payload={"id": pending, "result": {"data": []}})
+        self.assertEqual(self.read("thread/read"), {"threadId": "saved"})
+        self.command("events status")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        reports = [json.loads(line) for line in output.splitlines() if '"client.observations"' in line]
+        self.assertFalse(reports[0]["specialized"])
+        active = [r for r in reports if r["state"] == "checking" and r["conversation"] == "saved"]
+        self.assertTrue(active and all(r["specialized"] and r["connected"] for r in active))
+        self.assertTrue(reports[-1]["specialized"])
+        self.assertEqual(reports[-1]["conversation"], "saved")
+        self.assertFalse(reports[-1]["connected"])
+        self.assertNotIn("Review probe", output)
+        self.assertNotIn("changed", output)
+
+    def test_known_id_never_reloads_file(self):
+        self.launch("alpha", "--instructions-file", str(self.root / "absent"))
+        self.provider()
+        self.assertEqual(self.read("thread/read"), {"threadId": "alpha"})
+        self.reply(thread={"id": "alpha", "status": {"type": "notLoaded"}})
+        self.assertEqual(self.read("thread/resume"), {"threadId": "alpha"})
+        self.reply(thread={"id": "alpha", "status": {"type": "idle"}})
+        self.assertEqual(self.read("mcpServerStatus/list")["threadId"], "alpha")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertNotIn('"specialized":true', output)
+
+    def test_pending_instruction_identity(self):
+        project = self.root / "project"
+        project.mkdir()
+        path = self.procedure()
+        self.launch("new", "--event-workspace", str(project), "--instructions-file", str(path))
+        self.provider()
+        self.assertEqual(self.read("thread/start")["developerInstructions"], path.read_text())
+        first = self.request["id"]
+        self.command("events disable")
+        self.barrier()
+        path.write_text("second")
+        self.command("events enable")
+        self.barrier()
+        self.send(kind="appserver", payload={"id": first, "result": {"thread": {"id": "retired"}}})
+        self.assertEqual(self.read("thread/start"), {"cwd": str(project), "developerInstructions": "second"})
+        self.reply(thread={"id": "correct"})
+        self.assertEqual(self.read("mcpServerStatus/list")["threadId"], "correct")
+
+    def test_creation_interrupted_by_provider_restart(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.launch("new", "--event-workspace", str(project), "--instructions-file", str(self.procedure()))
+        self.provider()
+        self.read("thread/start")
+        self.command("events suspend")
+        self.barrier()
+        self.send(kind="bridge.provider", state="disconnected", providerGeneration=1)
+        self.send(kind="bridge.provider", state="ready", providerGeneration=2)
+        self.sync_peer()
+        self.command("events enable")
+        self.barrier()
+        self.command("events status")
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        reports = [json.loads(line) for line in output.splitlines() if '"client.observations"' in line]
+        self.assertTrue(any(r["uncertain"] == 1 and "unresolved" in r["reason"] and not r["specialized"] for r in reports))
+
+    def test_new_with_skill_refuses_changed_workspace(self):
+        self.launch()
+        self.provider()
+        self.command("new --skill sample -- ask")
+        self.assertEqual(self.read("skills/list"), {})
+        self.reply(data=[{"cwd": "/resolved", "skills": [{"name": "sample", "enabled": True, "path": "/s"}], "errors": []}])
+        self.assertEqual(self.read("thread/start"), {})
+        self.reply(thread={"id": "new-project", "cwd": "/different"})
+        self.barrier()
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertIn("prompt withheld", output)
+
+    def test_grant_revocation_during_prompted_creation(self):
+        self.launch(None, "--instructions-file", str(self.procedure()))
+        self.provider()
+        self.command("new ask")
+        self.assertIn("developerInstructions", self.read("thread/start"))
+        self.send(kind="bridge.controller", controllerConnectionId="other")
+        self.send(kind="bridge.controller", controllerConnectionId="me")
+        self.reply(thread={"id": "late"})
+        self.barrier()
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        self.assertIn("operation cancelled", output)
+
+    def test_native_skill_inputs(self):
+        self.launch()
+        self.provider()
+        skill = {"name": "review-probe", "enabled": True, "path": "/provider/review probe/SKILL.md"}
+        for method in ["skills --cwd /actual", "turn alpha --skill review-probe -- why?",
+                       "new --skill review-probe --cwd /actual -- why?"]:
+            self.command(method)
+            if method.startswith("turn"):
+                self.assertEqual(self.read("thread/read"), {"threadId": "alpha"})
+                self.reply(thread={"id": "alpha", "cwd": "/actual"})
+            self.assertEqual(self.read("skills/list"), {"cwds": ["/actual"]})
+            self.reply(data=[{"cwd": "/actual", "skills": [skill], "errors": []}])
+            if method.startswith("new"):
+                self.assertEqual(self.read("thread/start"), {"cwd": "/actual"})
+                self.reply(thread={"id": "beta", "cwd": "/actual"})
+            if not method.startswith("skills"):
+                self.assertEqual(self.read("turn/start"), {
+                    "threadId": "alpha" if method.startswith("turn") else "beta",
+                    "input": [{"type": "text", "text": "$review-probe why?"},
+                              {"type": "skill", "name": skill["name"], "path": skill["path"]}]})
+                self.reply(turn={"id": "t"})
+            self.barrier()
+        self.command("turn alpha -- --skill literal -- text")
+        self.assertEqual(self.read("turn/start")["input"], [{"type": "text", "text": "--skill literal -- text"}])
+
+    def test_unresolvable_skills_and_grant_loss(self):
+        self.launch()
+        self.provider()
+        skill = {"name": "x", "enabled": True, "path": "/skills/x/SKILL.md"}
+        for skills, errors in [([], []), ([dict(skill, enabled=False)], []), ([skill, skill], []),
+                               ([skill], [{"message": "failure"}]), ([skill], [])]:
+            self.command("new --skill x -- ask")
+            self.assertEqual(self.read("skills/list"), {})
+            if skills == [skill] and not errors:
+                self.send(kind="bridge.controller", controllerConnectionId="other")
+                self.send(kind="bridge.controller", controllerConnectionId="me")
+            self.reply(data=[{"cwd": "/provider", "skills": skills, "errors": errors}])
+            self.barrier()
+        self.command("quit")
+        output, _ = self.child.communicate(timeout=4)
+        for error in ["skill not found", "skill disabled", "ambiguous skill", "discovery failed", "cancelled"]:
+            self.assertIn(error, output)
+
+    def test_saved_controller_names(self):
+        path = self.procedure()
+        config = self.root / "controller.conf"
+        common = dict(env=self.env, cwd=self.root, timeout=5, capture_output=True, text=True)
+        help_result = subprocess.run([self.cmd[0], "--help=expanded"], **common)
+        self.assertEqual(help_result.returncode, 2)
+        self.assertIn("codex-controller-stdio [OPTIONS]", help_result.stdout)
+        self.assertIn("--instructions-file", help_result.stdout)
+        self.assertNotIn("codex-bridge-client", help_result.stdout)
+        result = subprocess.run([self.cmd[0], "--write-config", config, "codex-controller", "--instructions-file", path,
+                                 "--json", "codex-controller-unix", "remote", "--sun-path", str(self.root / "a b")], **common)
+        self.assertEqual(result.returncode, 2, result)
+        saved = config.read_text()
+        result = subprocess.run([self.cmd[0], "--config-file", config, "-S"], **common)
+        self.assertEqual(result.returncode, 2)
+        for key in ["codex-controller.instructions-file", "codex-controller.json", "codex-controller-unix.remote.sun-path"]:
+            entry, = [line for line in saved.splitlines() if line.startswith(key + "=")]
+            self.assertIn(entry, result.stdout)
+        self.assertNotIn("Review probe", saved + result.stdout + result.stderr)
 
     def test_raw_envelope_admission(self):
         self.launch("alpha")
@@ -212,7 +489,7 @@ class Controller(unittest.TestCase):
         self.resolve()
 
     def test_terminal_after_retry(self):
-        retry = ["codex-bridge-client-unix", "socket", "--retry=true", "--retry-on-fatal=true", "--retry-tries=1",
+        retry = ["codex-controller-unix", "socket", "--retry=true", "--retry-on-fatal=true", "--retry-tries=1",
                  "--retry-timeout=1", "--reconnect=false"]
         result = subprocess.run(self.cmd + self.events + ["alpha"] + retry, env=self.env, cwd=self.root, timeout=6,
                                 stdin=subprocess.DEVNULL, capture_output=True)

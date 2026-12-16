@@ -19,7 +19,7 @@
 ## Runtime Shape
 
 ```text
-CodexUI / CodexWUI / codex-bridge-client / SNode.C apps
+CodexUI / CodexWUI / codex-controller / SNode.C apps
         |
         | slim bridge JSON protocol over SNode.C transports
         v
@@ -200,9 +200,9 @@ AISuite owns only bridge-level concerns:
 - close reasons
 - telemetry
 
-## `codex-bridge-client` Architecture
+## `codex-controller` Architecture
 
-`codex-bridge-client` is a thin interactive SNode.C application built on the required codex frontend proxy SDK. Its command-line interaction maps directly to current typed app-server and bridge operations.
+`codex-controller` is a thin interactive SNode.C application built on the required codex frontend proxy SDK. Its command-line interaction maps directly to current typed app-server and bridge operations.
 
 The implementation follows the ordinary SNode.C client application boundary demonstrated by `mqttcli`, `mqttintegrator`, and `mqttbridge`. Application developers compose `SocketClient`, `SocketContextFactory`, `SocketContext`, and, for WebSocket transport, `SubProtocolFactory` and `SubProtocol`. Generic socket classes remain unaware of Codex. The internal template and component machinery provides modular transport reuse; the application-facing object graph stays small.
 
@@ -259,7 +259,7 @@ Ownership is explicit: `main` owns the SDK, session, mediator, and transport han
 The application sources belong in:
 
 ```text
-src/apps/codex-bridge-client/
+src/apps/codex-controller/
     main.cpp
     Configuration.{h,cpp}
     CommandParser.{h,cpp}
@@ -412,7 +412,7 @@ Application shutdown terminates the selected flow and shuts down the active `Cli
 
 ## Shared Application Contract
 
-The following rules apply to both `codex-bridge` and `codex-bridge-client`. They keep the two applications on one lossless protocol and SDK contract while allowing each application to compose its own SNode.C server or client transports.
+The following rules apply to both `codex-bridge` and `codex-controller`. They keep the two applications on one lossless protocol and SDK contract while allowing each application to compose its own SNode.C server or client transports.
 
 ### SNode.C composition
 
@@ -656,13 +656,13 @@ Agent/model selection options (`--agent`, `--model-provider`, `--model` and the 
 
 The frontend choice is independent of `codex --app-server-transport`. A private parent runs `codex-bridge --daemonize=false`, disables all listening frontends including `codex-bridge --disabled=true` and enables `codex-bridge-stdio --disabled=false`. The `local` section defaults to `--input-fd 0 --output-fd 1 --ownership take`. The other ownership setting is `borrow`. Inspect the descriptor and queue options with `codex-bridge codex-bridge-stdio local --help=exact` and `codex-bridge codex-bridge-stdio connection --help=exact`. Reserve stdout for protocol traffic.
 
-Use each instance's `local` or `remote`, `tls`, `connection` and `socket` sections for binding, peer trust, limits and retries. Do not duplicate transport options in application configuration. `codex-bridge-client` uses `codex-bridge-client-unix` for its private default frontend connection; inspect its own help for compiled alternatives.
+Use each instance's `local` or `remote`, `tls`, `connection` and `socket` sections for binding, peer trust, limits and retries. Do not duplicate transport options in application configuration. `codex-controller` uses `codex-controller-unix` for its private default frontend connection; inspect its own help for compiled alternatives.
 
 Codex connections are legitimately quiet while users inspect work or while a turn waits elsewhere in the system. Production provider and frontend stream instances therefore default their SNode.C connection read and write inactivity timeouts to zero (unlimited). These are instance defaults configured through the existing `Connection` config section, not new application options. SNode.C accepts zero for both timeout options and converts explicitly between numeric CLI seconds and `utils::Timeval`; finite values remain available as normal per-instance CLI/config overrides. Maximum frames, socket queue watermarks, owned-child stdin queue bounds, connect timeouts, and explicit lifecycle control remain active.
 
 ## Canonical Implementation Scope
 
-The canonical source tree contains the implementation under `src/ai/openai/codex`, the `codex-bridge` and `codex-bridge-client` applications, this architecture contract, and the focused tests described below. It does not modify the OpenAI app-server.
+The canonical source tree contains the implementation under `src/ai/openai/codex`, the `codex-bridge` and `codex-controller` applications, this architecture contract, and the focused tests described below. It does not modify the OpenAI app-server.
 
 ## Implemented System Report
 
@@ -680,7 +680,7 @@ The reusable static library is built as `ai-openai-codex`, exported and installe
 The two installed executables are:
 
 - `codex-bridge`, which composes one backend `CodexBridge`, one provider endpoint, and all configured frontend listeners;
-- `codex-bridge-client`, which composes the frontend proxy SDK, one selected SNode.C client transport, asynchronous command handling, nonblocking stdin, and human or JSONL presentation.
+- `codex-controller`, which composes the frontend proxy SDK, one selected SNode.C client transport, asynchronous command handling, nonblocking stdin, and human or JSONL presentation.
 
 The generated protocol header is produced by `tools/regenerate-codex-protocol.sh`, which pins and verifies one exact Codex release, extracts that release's experimental schema, and invokes `tools/generate-codex-protocol.mjs` for both language surfaces. Its adjacent manifest records the release, revision, experimental flag, source hashes, and generated surface. The currently imported schema generates 2,527 datatypes, including 90 canonical root types, 789 canonical v2 types, 170 client requests, 11 app-server requests, one client notification, and 84 app-server notifications. This is complete coverage of the imported public experimental schema, not a hand-selected method subset. Each facade retains native JSON through `getRaw()`, and the bridge also preserves a raw JSON path for forward compatibility. CI reruns the pinned generator and rejects any checked-artifact drift.
 
@@ -854,6 +854,7 @@ Only the stdio row launches and supervises a process. Selecting Unix, IPv4, or I
 
 | Transport | Encoding | Encryption | Application support |
 | --- | --- | --- | --- |
+| Private stdio | JSONL | Local child pipes | Disabled by default, one owning frontend |
 | Unix domain stream | JSONL | None | Built in; listener enabled by default |
 | IPv4 TCP | JSONL | None | Built in; listener disabled by default |
 | IPv6 TCP | JSONL | None | Built in; listener disabled by default |
@@ -866,7 +867,7 @@ Only the stdio row launches and supervises a process. Selecting Unix, IPv4, or I
 | RFCOMM | JSONL | None | Conditional |
 | RFCOMM TLS | JSONL | TLS | Conditional |
 
-Application support applies to both `codex-bridge` and `codex-bridge-client`. Reusable proxies/adapters are complete for every row: TLS streams use native SNode.C TLS, WSS uses its TLS/HTTP/WebSocket stack, and RFCOMM uses its plain or TLS RFCOMM stream. Every non-RFCOMM row has deterministic and real app-server end-to-end verification. RFCOMM verification is not automated and requires suitable Bluetooth runtime and hardware.
+Application support applies to both `codex-bridge` and `codex-controller`. Reusable proxies/adapters are complete for every row: TLS streams use native SNode.C TLS, WSS uses its TLS/HTTP/WebSocket stack, and RFCOMM uses its plain or TLS RFCOMM stream. Every non-RFCOMM row has deterministic and real app-server end-to-end verification. RFCOMM verification is not automated and requires suitable Bluetooth runtime and hardware.
 
 The frontend matrix carries the same bridge envelope, controller/observer policy, generated API, raw payload, and asynchronous callback behavior over every row. TLS changes only the SNode.C transport below the Codex context. WebSocket changes only framing and HTTP upgrade. Neither adds authentication, state retention, or another protocol authority.
 
@@ -877,7 +878,7 @@ The frontend matrix carries the same bridge envelope, controller/observer policy
 | Backend SDK/router | `AppServerEndpoint` | Server: `FrontendEndpoint` adapters |
 | `codex-bridge` | One stdio or external WebSocket provider | Server: all enabled transports concurrently |
 | Frontend proxy SDK | Remote through bridge | Client: `ClientConnection` adapters |
-| `codex-bridge-client` | Remote through bridge | Client: one enabled transport |
+| `codex-controller` | Remote through bridge | Client: one enabled transport |
 
 Both SDKs belong to `AISuite::OpenAICodex` and expose the complete imported typed schema and raw app-server JSON. The bridge uses the backend SDK with unchanged fanout/routing. The interactive client has the complete SDK available but exposes common operations through its command grammar, with `raw` and watch output for raw JSON. None of these surfaces maintains a domain cache. The backend SDK/router and bridge are not frontend clients; the frontend SDK and interactive client are not frontend servers.
 
@@ -911,11 +912,19 @@ The three external app-server WebSocket provider modes are tested directly again
 
 The client CLI does not need a handwritten command for every generated method to be protocol-complete: arbitrary schema-defined JSON-RPC remains reachable through `raw`, while C++ applications use the complete generated proxy API. CodexUI uses that proxy API and one selected frontend transport. Other visual clients use the same boundary; they are client applications, not additional bridge authorities.
 
+### Controller lifetime and specialization
+
+The [terminal controller](../guides/codex-controller.md) and CodexUI each select exactly one frontend transport. With private stdio the frontend owns the bridge through SNode.C. Only completion after stream retirement and child reaping permits another launch. A listening frontend never owns its bridge. Both use the same SDK and the role granted by the bridge.
+
+A fresh observation binding can pass validated developer instructions to `Observations::enable`. Each admitted creation is identified by its workspace and instruction bytes. Losing permission prevents further consumption. A matching late reply can settle a known ID without reviving that grant. Uncertain creations require identity reconciliation. The original two-argument call still sends only the workspace for new observation threads.
+
+Codex owns standing instructions and native skills. The controller resolves an explicit skill in the provider workspace before a prompted operation. No automatic observation receives skill input. The bridge has no file access or policy role in this selection.
+
 ### Application and configuration implementation
 
 Both applications register a `utils::SubCommand` before `core::SNodeC::init()`. Their application options cover only Codex-specific semantics. Socket addresses, ports, Unix paths, TLS material, RFCOMM settings, retry, reconnect, timeouts, and queue behavior remain native SNode.C instance configuration.
 
-`codex-bridge-client` implements the interactive `help`, `quit`, `reconnect`, `watch`, `events`, `snapshot`, `replay`, `acquire`, `release`, `threads`, `start`, `resume`, `new`, `read`, `turn`, `interrupt`, and `raw` command grammar. Commands that map to app-server operations use generated typed SDK calls and asynchronous callbacks. The `events` commands control the frontend binding. With `codex-client --events` the client acquires unowned control at startup and stays alive at stdin EOF. Without it, EOF still ends the session. `raw` provides direct native JSON-RPC access. `watch` controls notification presentation only. `snapshot` performs a transient fresh query and `replay` does not claim a bridge-owned retained event log.
+`codex-controller` implements the interactive `help`, `quit`, `reconnect`, `watch`, `events`, `snapshot`, `replay`, `acquire`, `release`, `threads`, `skills`, `start`, `resume`, `new`, `read`, `turn`, `interrupt`, and `raw` command grammar. Commands that map to app-server operations use generated typed SDK calls and asynchronous callbacks. The `events` commands control the frontend binding. With `codex-controller --events` the client acquires unowned control at startup and stays alive at stdin EOF. Without it, EOF still ends the session. `raw` provides direct native JSON-RPC access. `watch` controls notification presentation only. `snapshot` performs a transient fresh query and `replay` does not claim a bridge-owned retained event log.
 
 Standard input is nonblocking and integrated with the SNode.C event loop. Explicit reconnect terminates the selected native client flow and waits for its asynchronous termination before starting the next connection cycle. JSON mode emits exactly one compact object per line to stdout and explicitly flushes each line; diagnostics remain on stderr. This permits interactive use through pipes without requiring `stdbuf` or waiting for process exit.
 
@@ -923,7 +932,7 @@ Standard input is nonblocking and integrated with the SNode.C event loop. Explic
 
 `AISUITE_BUILD_CODEX_TESTS` registers only the focused `tests/codex` suite. There is no compatibility build switch or second Codex implementation in the canonical source tree.
 
-The library headers, `AISuite::OpenAICodex` target, `codex-bridge`, and `codex-bridge-client` are installable. The package configuration resolves the SNode.C components required by the exported static library. CI checks out and builds SNode.C default branch/HEAD, builds with parallelism eight, prepares the shared SNode.C runtime directories before parallel process tests, runs the focused tests, and verifies installation.
+The library headers, `AISuite::OpenAICodex` target, `codex-bridge`, and `codex-controller` are installable. The package configuration resolves the SNode.C components required by the exported static library. CI checks out and builds SNode.C default branch/HEAD, builds with parallelism eight, prepares the shared SNode.C runtime directories before parallel process tests, runs the focused tests, and verifies installation.
 
 ### Completion audit result
 
@@ -1055,7 +1064,7 @@ Mocks in these tests end at the precise boundary under test. They store messages
 
 ### `codex-bridge` to client communication tests
 
-Every real transport test client has the same principal runtime shape as `codex-bridge-client`:
+Every real transport test client has the same principal runtime shape as `codex-controller`:
 
 ```text
 native SNode.C SocketClient or HTTP/WebSocket client
@@ -1159,7 +1168,7 @@ Result:
 100% tests passed, 0 tests failed out of 26
 ```
 
-All registered Unix, IPv4, IPv6, JSONL, TLS, WebSocket, and WSS cases passed, including the nine real-app-server end-to-end variants. The build of `codex-bridge` and `codex-bridge-client` also succeeded. A separate pipe-level probe verified that rebuilt `codex-bridge-client --json` emits a response before process exit without `stdbuf`, confirming the explicit JSONL flush behavior.
+All registered Unix, IPv4, IPv6, JSONL, TLS, WebSocket, and WSS cases passed, including the nine real-app-server end-to-end variants. The build of `codex-bridge` and `codex-controller` also succeeded. A separate pipe-level probe verified that rebuilt `codex-controller --json` emits a response before process exit without `stdbuf`, confirming the explicit JSONL flush behavior.
 
 A successful run proves the implemented routing, callback, framing, process, and enabled transport contracts described above. It does not override the explicit exclusions below and does not prove that the app-server can reconstruct live items omitted by its own `thread/read` projection.
 

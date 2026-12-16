@@ -15,7 +15,7 @@ socket=$XDG_RUNTIME_DIR/codex-bridge.sock
 commands=$XDG_RUNTIME_DIR/commands
 ready=$XDG_RUNTIME_DIR/ready
 mqtt= bridge= client= restart= stop= pipes=
-for tool in flock stat mkfifo grep codex-bridge-client; do
+for tool in flock stat mkfifo grep codex-controller; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 private_directory() {
@@ -122,7 +122,7 @@ fi
 start_controller() {
     local signal result=0 deadline=$((SECONDS+30))
     exec 7<>"$ready"
-    codex-bridge-client --config-file "$PWD/client.conf" --daemonize=false codex-client --events --event-ready-fd 3 \
+    codex-controller --config-file "$PWD/client.conf" --daemonize=false codex-controller --events --event-ready-fd 3 \
         <>"$commands" 3>&7 7>&- 9<&- &
     client=$!
     if [[ -n $stop ]]; then

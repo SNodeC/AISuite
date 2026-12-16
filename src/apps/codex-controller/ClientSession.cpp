@@ -2,13 +2,13 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#include "apps/codex-bridge-client/ClientSession.h"
+#include "apps/codex-controller/ClientSession.h"
 
 #include "ai/openai/codex/frontend/CodexBridge.h"
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
-#include "apps/codex-bridge-client/Configuration.h"
-#include "apps/codex-bridge-client/Presenter.h"
+#include "apps/codex-controller/Configuration.h"
+#include "apps/codex-controller/Presenter.h"
 
 #include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <variant>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     namespace codex = ai::openai::codex;
 
@@ -44,6 +44,9 @@ namespace apps::codex_bridge_client {
             }
         });
         sdk_.onBridgeEvent([this](const nlohmann::json& message) {
+            if (!sdk_.isController() || !sdk_.providerReady()) {
+                ++grant_;
+            }
             presenter_.bridgeEvent(message);
             if (starting()) {
                 startup(message);
@@ -66,7 +69,7 @@ namespace apps::codex_bridge_client {
                 if (status.state == "receiving") {
                     ready();
                 } else if (status.state == "suspended") {
-                    startupFailure(status.reason);
+                    fail(status.reason);
                 }
             }
         });
@@ -78,18 +81,16 @@ namespace apps::codex_bridge_client {
         sdk_.onBridgeEvent({});
     }
 
-    void ClientSession::startupFailure(std::string message) {
+    void ClientSession::fail(std::string message) {
         presenter_.error(message);
-        if (starting()) {
-            startup_ = Startup::Failed;
-            quit_();
-        }
+        startup_ = Startup::Failed;
+        quit_();
     }
 
     void ClientSession::ready() {
         const int fd = configuration_.readyDescriptor();
         if (fd != 0 && (fd < 3 || ::write(fd, "ready\n", 6) != 6)) {
-            startupFailure("cannot notify supervisor");
+            fail("cannot notify supervisor");
         } else {
             startup_ = startup_ == Startup::Pause ? Startup::Paused : Startup::Done;
         }
@@ -114,11 +115,11 @@ namespace apps::codex_bridge_client {
                 events("enable");
             }
         } else if (!sdk_.isController() && (sdk_.controllerConnectionId() || message.value("code", "") == "controller-claim-rejected")) {
-            startupFailure("another frontend owns controller authority");
+            fail("another frontend owns controller authority");
         } else if (!claiming_ && !sdk_.isController() && message.value("kind", "") == "bridge.controller") {
             claiming_ = true;
             if (!sdk_.claimController()) {
-                startupFailure("controller claim refused");
+                fail("controller claim refused");
             }
         }
     }
@@ -131,6 +132,8 @@ namespace apps::codex_bridge_client {
         return {{"kind", "client.observations"},
                 {"state", paused ? "suspended" : status.state},
                 {"reason", paused ? "user" : status.reason},
+                {"connected", sdk_.connectionId().has_value()},
+                {"specialized", sdk_.observations().specialized()},
                 {"controller", sdk_.isController()},
                 {"providerReady", sdk_.providerReady()},
                 {"conversation", b.conversation},
@@ -173,10 +176,21 @@ namespace apps::codex_bridge_client {
         }
         if (start && !status.active() && (available || startup_ == Startup::Done)) {
             auto binding = configuration_.binding();
-            if (binding.conversation == "new" && !status.binding.conversation.empty()) {
-                binding.conversation = status.binding.conversation;
+            std::string instructions, error;
+            if (binding.conversation == "new") {
+                if (!status.binding.conversation.empty() && status.binding.conversation != "new") {
+                    binding.conversation = status.binding.conversation;
+                } else {
+                    instructions = configuration_.instructions(error);
+                }
             }
-            observations.enable(std::move(binding), configuration_.source().reception());
+            if (error.empty()) {
+                observations.enable(std::move(binding), configuration_.source().reception(), std::move(instructions));
+            } else if (starting()) {
+                fail(error);
+            } else {
+                presenter_.error(error);
+            }
         } else if (action == "disable") {
             observations.disable();
         } else if (action == "suspend") {
@@ -195,9 +209,7 @@ namespace apps::codex_bridge_client {
         std::visit(
             [this]<typename Command>(Command&& value) {
                 using T = std::remove_cvref_t<Command>;
-                if constexpr (std::is_same_v<T, NoopCommand>) {
-                    return;
-                } else if constexpr (std::is_same_v<T, HelpCommand>) {
+                if constexpr (std::is_same_v<T, HelpCommand>) {
                     presenter_.localMessage(CommandParser::helpText());
                 } else if constexpr (std::is_same_v<T, QuitCommand>) {
                     quit_();
@@ -210,8 +222,9 @@ namespace apps::codex_bridge_client {
                     presenter_.localMessage(value.enabled ? "watch on" : "watch off");
                 } else if constexpr (std::is_same_v<T, SnapshotCommand>) {
                     presenter_.localMessage("snapshot is a transient fresh thread/list query");
-                    sdk_.threadList(codex::generated::v2::ThreadListParams(nlohmann::json::object()),
-                                    [this](auto& response) { reportError(response); });
+                    sdk_.threadList(codex::generated::v2::ThreadListParams(nlohmann::json::object()), [this](auto& response) {
+                        reportError(response);
+                    });
                 } else if constexpr (std::is_same_v<T, ReplayCommand>) {
                     static_cast<void>(value.sequence);
                     presenter_.error("replay is unavailable because codex-bridge retains no event log");
@@ -224,23 +237,29 @@ namespace apps::codex_bridge_client {
                         presenter_.error("controller release could not be sent");
                     }
                 } else if constexpr (std::is_same_v<T, ThreadListCommand>) {
-                    sdk_.threadList(value.parameters, [this](auto& response) { reportError(response); });
-                } else if constexpr (std::is_same_v<T, ThreadStartCommand>) {
-                    sdk_.threadStart(value.parameters, [this](auto& response) { reportError(response); });
+                    sdk_.threadList(value.parameters, [this](auto& response) {
+                        reportError(response);
+                    });
+                } else if constexpr (std::is_same_v<T, SkillsCommand>) {
+                    skills(std::move(value.cwd), {});
                 } else if constexpr (std::is_same_v<T, ThreadResumeCommand>) {
-                    sdk_.threadResume(value.parameters, [this](auto& response) { reportError(response); });
+                    sdk_.threadResume(value.parameters, [this](auto& response) {
+                        reportError(response);
+                    });
                 } else if constexpr (std::is_same_v<T, ThreadReadCommand>) {
-                    sdk_.threadRead(value.parameters, [this](auto& response) { reportError(response); });
-                } else if constexpr (std::is_same_v<T, TurnStartCommand>) {
-                    sdk_.turnStart(value.parameters, [this](auto& response) { reportError(response); });
+                    sdk_.threadRead(value.parameters, [this](auto& response) {
+                        reportError(response);
+                    });
                 } else if constexpr (std::is_same_v<T, TurnInterruptCommand>) {
-                    sdk_.turnInterrupt(value.parameters, [this](auto& response) { reportError(response); });
+                    sdk_.turnInterrupt(value.parameters, [this](auto& response) {
+                        reportError(response);
+                    });
                 } else if constexpr (std::is_same_v<T, RawCommand>) {
                     if (!sdk_.sendRawJson(value.message)) {
                         presenter_.error("raw app-server message was rejected");
                     }
-                } else if constexpr (std::is_same_v<T, NewCommand>) {
-                    startNew(std::move(value));
+                } else if constexpr (std::is_same_v<T, PromptCommand>) {
+                    prompt(std::move(value));
                 } else if constexpr (std::is_same_v<T, CommandParseError>) {
                     presenter_.error(value.message);
                 }
@@ -252,21 +271,138 @@ namespace apps::codex_bridge_client {
         presenter_.error(message);
     }
 
-    void ClientSession::startNew(NewCommand command) {
-        sdk_.threadStart(command.options, [this, prompt = std::move(command.prompt)](auto& response) mutable {
-            if (!response) {
-                reportError(response);
-                return;
-            }
-            const std::optional<std::string> threadId = response.thread().id();
-            if (!threadId) {
-                presenter_.error("thread/start response omitted thread id");
-                return;
-            }
-            codex::generated::v2::TurnStartParams turn(
-                {{"threadId", *threadId}, {"input", {{{"type", "text"}, {"text", std::move(prompt)}}}}});
-            sdk_.turnStart(turn, [this](auto& turnResponse) { reportError(turnResponse); });
-        });
+    bool ClientSession::current(std::uint64_t grant) {
+        const bool valid = grant == grant_ && sdk_.isController() && sdk_.providerReady();
+        if (!valid) {
+            presenter_.error("operation cancelled, provider or controller grant unavailable");
+        }
+        return valid;
     }
 
-} // namespace apps::codex_bridge_client
+    void ClientSession::prompt(PromptCommand command) {
+        std::string failure;
+        if (command.threadId.empty()) {
+            auto text = configuration_.instructions(failure);
+            if (!text.empty()) {
+                command.options["developerInstructions"] = std::move(text);
+            }
+        }
+        if (!failure.empty()) {
+            presenter_.error(failure);
+        } else if (command.skill.empty()) {
+            submit(std::move(command));
+        } else if (current(grant_)) {
+            if (command.threadId.empty()) {
+                auto cwd = command.options.value("cwd", "");
+                skills(std::move(cwd), std::move(command));
+            } else {
+                codex::generated::v2::ThreadReadParams params({{"threadId", command.threadId}});
+                sdk_.threadRead(params, [this, grant = grant_, command = std::move(command)](auto& reply) mutable {
+                    if (!reply) {
+                        reportError(reply);
+                    } else if (current(grant)) {
+                        const auto thread = reply.thread();
+                        const auto cwd = thread.cwd().getPayload();
+                        if (thread.id() == command.threadId && cwd.is_string() && cwd != "") {
+                            skills(cwd, std::move(command));
+                        } else {
+                            presenter_.error("thread workspace unavailable");
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    void ClientSession::skills(std::string cwd, PromptCommand command) {
+        using List = codex::generated::client_requests::SkillsList;
+        auto params = nlohmann::json::object();
+        if (!cwd.empty()) {
+            params["cwds"] = {cwd};
+        }
+        sdk_.request<List>(
+            List::Params(std::move(params)), [this, grant = grant_, cwd, command = std::move(command)](List::Response& reply) mutable {
+                if (!reply) {
+                    reportError(reply);
+                } else {
+                    std::string path, workspace, failure;
+                    try {
+                        const auto& data = reply.getPayload().at("data");
+                        const auto& entry = data.at(0);
+                        workspace = entry.at("cwd").get<std::string>();
+                        if (data.size() != 1 || workspace.empty() || (!cwd.empty() && workspace != cwd) || !entry.at("skills").is_array() ||
+                            !entry.at("errors").is_array() || !entry.at("errors").empty()) {
+                            failure = "skill discovery failed for the requested workspace";
+                        } else if (!command.skill.empty()) {
+                            const nlohmann::json* selected = nullptr;
+                            for (const auto& skill : entry.at("skills")) {
+                                if (skill.at("name") == command.skill) {
+                                    if (selected) {
+                                        failure = "ambiguous skill name";
+                                    }
+                                    selected = &skill;
+                                }
+                            }
+                            if (!selected) {
+                                failure = "skill not found";
+                            } else if (failure.empty()) {
+                                if (!selected->at("enabled").get<bool>()) {
+                                    failure = "skill disabled";
+                                } else {
+                                    path = selected->at("path").get<std::string>();
+                                    if (path.empty()) {
+                                        failure = "skill path missing";
+                                    }
+                                }
+                            }
+                        }
+                    } catch (const nlohmann::json::exception&) {
+                        failure = "invalid skill discovery response";
+                    }
+                    if (!failure.empty()) {
+                        presenter_.error(failure);
+                    } else if (!command.skill.empty() && current(grant)) {
+                        submit(std::move(command), std::move(path), std::move(workspace));
+                    }
+                }
+            });
+    }
+
+    void ClientSession::submit(PromptCommand command, std::string path, std::string workspace) {
+        nlohmann::json input = nlohmann::json::array();
+        if (!command.prompt.empty()) {
+            if (!command.skill.empty()) {
+                command.prompt = "$" + command.skill + " " + command.prompt;
+            }
+            input.push_back({{"type", "text"}, {"text", std::move(command.prompt)}});
+            if (!command.skill.empty()) {
+                input.push_back({{"type", "skill"}, {"name", command.skill}, {"path", std::move(path)}});
+            }
+        }
+        auto turn = [this, input = std::move(input)](const std::string& id) {
+            if (!input.empty()) {
+                codex::generated::v2::TurnStartParams params({{"threadId", id}, {"input", input}});
+                sdk_.turnStart(params, [this](auto& reply) {
+                    reportError(reply);
+                });
+            }
+        };
+        if (command.threadId.empty()) {
+            codex::generated::v2::ThreadStartParams params(std::move(command.options));
+            sdk_.threadStart(params, [this, grant = grant_, turn = std::move(turn), workspace = std::move(workspace)](auto& reply) {
+                if (!reply) {
+                    presenter_.error("thread/start failed, verify the outcome before retrying");
+                } else if (const auto id = reply.thread().id(); !id || id->empty()) {
+                    presenter_.error("thread/start response omitted thread id");
+                } else if (!workspace.empty() && reply.thread().cwd().getPayload() != workspace) {
+                    presenter_.error("created thread workspace differs from skill discovery, prompt withheld");
+                } else if (current(grant)) {
+                    turn(*id);
+                }
+            });
+        } else {
+            turn(command.threadId);
+        }
+    }
+
+} // namespace apps::codex_controller

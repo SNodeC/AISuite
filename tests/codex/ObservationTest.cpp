@@ -526,6 +526,24 @@ int main(int argc, char** argv) {
     events.disable();
     reply({{"thread", {{"id", "separate"}}}});
 
+    creating.workspace = "/shared";
+    events.enable(creating, fixture, "procedure A");
+    test.expect(requests.back().at("params") == Json{{"cwd", "/shared"}, {"developerInstructions", "procedure A"}} && !events.specialized(),
+                "a requested procedure is not a confirmed specialization");
+    events.enable(creating, fixture, "procedure B");
+    reply({{"thread", {{"id", "retired"}}}});
+    test.expect(requests.back().at("method") == "thread/start" &&
+                    requests.back().at("params").at("developerInstructions") == "procedure B" &&
+                    events.status().binding.conversation == "new" && !events.specialized(),
+                "different procedures cannot share a pending thread in the same workspace");
+    events.enable(creating, fixture, "procedure B");
+    reply({{"thread", {{"id", "specialized"}}}});
+    test.expect(requests.back().at("method") == "thread/read" && requests.back().at("params").at("threadId") == "specialized" &&
+                    events.specialized(),
+                "the matching late creation retains the confirmed ID and procedure");
+    events.disable();
+    reply({{"thread", {{"id", "specialized"}, {"status", {{"type", "idle"}}}}}});
+
     bool generationReady = false;
     armFixture();
     events.onChange([&](const auto&, const auto*) {

@@ -49,7 +49,7 @@ namespace ai::openai::codex::frontend {
                 try {
                     (*handler)(bridgeMessage);
                 } catch (...) {
-                    std::clog << "codex-bridge-client: bridge event callback failed\n";
+                    std::clog << "codex-frontend: bridge event callback failed\n";
                 }
             }
         } else if (valid && payload != bridgeMessage.end() && payload->is_object()) {
@@ -74,7 +74,7 @@ namespace ai::openai::codex::frontend {
                 try {
                     (*raw)(protocol::AppServerDirection::FromAppServer, *payload);
                 } catch (...) {
-                    std::clog << "codex-bridge-client: raw inbound callback failed\n";
+                    std::clog << "codex-frontend: raw inbound callback failed\n";
                 }
             }
             if (request) {
@@ -87,7 +87,7 @@ namespace ai::openai::codex::frontend {
                         const auto dispatch = handler->second;
                         (*dispatch)(*payload);
                     } catch (...) {
-                        std::clog << "codex-bridge-client: server event callback failed\n";
+                        std::clog << "codex-frontend: server event callback failed\n";
                         if (id) {
                             sendServerError(payload->at("id"), -32603, "frontend request handler failed", nullptr);
                         }
@@ -134,7 +134,7 @@ namespace ai::openai::codex::frontend {
                 handler(message);
             }
         } catch (...) {
-            std::clog << "codex-bridge-client: response callback failed\n";
+            std::clog << "codex-frontend: response callback failed\n";
         }
     }
 
@@ -285,7 +285,7 @@ namespace ai::openai::codex::frontend {
                 try {
                     (*raw)(protocol::AppServerDirection::ToAppServer, message);
                 } catch (...) {
-                    std::clog << "codex-bridge-client: raw outbound callback failed\n";
+                    std::clog << "codex-frontend: raw outbound callback failed\n";
                 }
             }
         }

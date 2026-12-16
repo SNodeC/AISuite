@@ -67,13 +67,15 @@ The default configuration uses the owned stdio app-server and a private Unix fro
 **Terminal 2:** select the Unix client, using the same user and runtime environment as the bridge:
 
 ```sh
-codex-bridge-client --config-file /dev/null \
-  codex-bridge-client-unix --disabled=false
+codex-controller --config-file /dev/null \
+  codex-controller-unix --disabled=false
 ```
 
 The bridge and interactive client use the same private runtime socket default when launched by the same user with the same environment. Once connected and the provider is ready, enter `threads`; use `help` to inspect commands and `quit` to exit.
 
 **Expected result:** `connected using Unix JSONL`, followed by a `thread/list` JSON response after `threads`. An empty thread list is a valid result. This verifies transport, bridge routing and app-server readiness without creating a thread or making a paid model request. Provider-startup or protocol errors are failures, not successful empty responses.
+
+See [Operating codex-controller](docs/guides/codex-controller.md) for private and shared deployments, config migration, per-conversation Markdown procedures and explicit skills.
 
 #### Run a private bridge over stdio
 
@@ -114,7 +116,7 @@ target_link_libraries(my_app PRIVATE AISuite::OpenAICodex)
 
 Public Codex headers live under `aisuite/ai/openai/codex`; the namespace is `ai::openai::codex`. Use the frontend proxy for the full Codex protocol or `frontend::CodexAgent` for the common conversation/start-turn/interrupt facade. The underlying Codex APIs remain accessible through `backend()`.
 
-Start with the [interactive client implementation](src/apps/codex-bridge-client) and [SDK architecture reference](docs/architecture/codex-bridge.md#banner).
+Start with the [interactive client implementation](src/apps/codex-controller) and [SDK architecture reference](docs/architecture/codex-bridge.md#banner).
 
 #### TypeScript / browser
 
@@ -162,7 +164,7 @@ For ready-made applications, see **[Codex(W)UI](https://github.com/SNodeC/CodexU
 - `AISuite::Anthropic` — Native Anthropic Messages API provider; optional at build time.
 - `@snodec/codex-frontend` — Framework-neutral TypeScript frontend proxy, connection lifecycle and generated protocol declarations.
 - `codex-bridge` — Multi-client bridge application; optional integrated HTTP/WebSocket listener.
-- `codex-bridge-client` — Interactive SNode.C frontend and [unattended observation controller](docs/guides/agent-providers.md#external-observations). The installed `codex-mqtt-run` script supervises one private deployment.
+- `codex-controller` — Interactive SNode.C frontend and [unattended observation controller](docs/guides/agent-providers.md#external-observations). The installed `codex-mqtt-run` script supervises one private deployment.
 
 #### One schema, two typed frontends
 

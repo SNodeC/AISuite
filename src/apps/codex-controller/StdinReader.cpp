@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#include "apps/codex-bridge-client/StdinReader.h"
+#include "apps/codex-controller/StdinReader.h"
 
 #include "core/eventreceiver/ReadEventReceiver.h"
 
@@ -19,7 +19,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace apps::codex_bridge_client {
+namespace apps::codex_controller {
 
     StdinReader::StdinReader(std::size_t maximumLineBytes,
                              LineHandler onLine,
@@ -27,11 +27,11 @@ namespace apps::codex_bridge_client {
                              ErrorHandler onError,
                              int descriptor)
         : core::eventreceiver::ReadEventReceiver(
-              "codex-bridge-client stdin",
+              "codex-controller stdin",
               snode::log::Scope{.origin = snode::log::Origin::Application,
                                 .boundary = snode::log::Boundary::Application,
                                 .component = "app",
-                                .identity = {.instance = "codex-bridge-client"}},
+                                .identity = {.instance = "codex-controller"}},
               core::DescriptorEventReceiver::TIMEOUT::DISABLE)
         , maximumLineBytes_(maximumLineBytes)
         , onLine_(std::move(onLine))
@@ -57,7 +57,7 @@ namespace apps::codex_bridge_client {
         }
         if (S_ISREG(status.st_mode)) {
             restoreFlags();
-            throw std::runtime_error("regular-file stdin is unsupported; pipe commands to codex-bridge-client");
+            throw std::runtime_error("regular-file stdin is unsupported; pipe commands to codex-controller");
         }
 
         if (S_ISCHR(status.st_mode) && ::isatty(descriptor_) == 0) {
@@ -213,4 +213,4 @@ namespace apps::codex_bridge_client {
         }
     }
 
-} // namespace apps::codex_bridge_client
+} // namespace apps::codex_controller

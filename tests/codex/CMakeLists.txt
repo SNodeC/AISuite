@@ -1,9 +1,9 @@
-if(TARGET codex-bridge-client)
+if(TARGET codex-controller)
     find_package(Python3 REQUIRED)
     add_test(
         NAME CodexControllerTest
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/controller.py
-                $<TARGET_FILE:codex-bridge-client>
+                $<TARGET_FILE:codex-controller>
     )
     set_tests_properties(CodexControllerTest PROPERTIES TIMEOUT 45)
     add_test(
@@ -11,6 +11,7 @@ if(TARGET codex-bridge-client)
         COMMAND
             ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bridge_stdio.py
             $<TARGET_FILE:codex-bridge> $<TARGET_FILE:CodexFakeStdioAppServer>
+            $<TARGET_FILE:codex-controller>
             $<$<TARGET_EXISTS:CodexWebSocketProviderAcceptanceTest>:$<TARGET_FILE:CodexWebSocketProviderAcceptanceTest>>
     )
     set_tests_properties(
@@ -20,7 +21,7 @@ if(TARGET codex-bridge-client)
     add_test(
         NAME CodexClientRuntimePathTest
         COMMAND
-            ${CMAKE_COMMAND} -DCLIENT=$<TARGET_FILE:codex-bridge-client>
+            ${CMAKE_COMMAND} -DCLIENT=$<TARGET_FILE:codex-controller>
             -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/client-runtime-path -P
             ${CMAKE_CURRENT_SOURCE_DIR}/ClientRuntimePathTest.cmake
     )

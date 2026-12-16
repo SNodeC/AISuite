@@ -921,14 +921,14 @@ After provider restart/reconnect:
 - do not attempt to merge old bridge-retained Codex objects into new provider
   responses.
 
-### 10.5 Recommended `codex-bridge-client` runtime object graph
+### 10.5 Recommended `codex-controller` runtime object graph
 
-`codex-bridge-client` follows the normal SNode.C client application boundary in
+`codex-controller` follows the normal SNode.C client application boundary in
 the same way that MQTTSuite applications keep MQTT behavior outside generic
 socket classes:
 
 ```text
-codex-bridge-client application
+codex-controller application
 |
 +-- Configuration : utils::SubCommand
 |   `-- Codex-specific application options only
