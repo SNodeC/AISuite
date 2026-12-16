@@ -77,7 +77,8 @@ namespace ai::openai::codex::frontend {
             activityRevision_ = 0;
             threadActive_ = false;
             status_.state = disabled ? "disabled" : "suspended";
-            status_.reason = std::move(reason);
+            const bool unresolved = creationUnresolved_ && reason != "binding replaced";
+            status_.reason = unresolved ? (disabled ? "creation unresolved" : "creation unresolved, " + reason) : std::move(reason);
             changed();
         }
     }
@@ -114,15 +115,13 @@ namespace ai::openai::codex::frontend {
     }
 
     bool Observations::created(const std::string& id) {
-        const bool known = !id.empty() && id != "new";
-        if (known) {
+        creationUnresolved_ = id.empty() || id == "new";
+        if (!creationUnresolved_) {
             status_.binding.conversation = id;
             source_->specialized = !source_->instructions.empty();
             source_->instructions = {};
-        } else {
-            pending_ = Pending::Unresolved;
         }
-        return known;
+        return !creationUnresolved_;
     }
 
     void Observations::bind(agent::ObservationBinding binding, std::shared_ptr<Reception> source) {
@@ -140,9 +139,6 @@ namespace ai::openai::codex::frontend {
                 pending_ = Pending::Request;
             }
             if (!creating) {
-                if (pending_ == Pending::Unresolved) {
-                    pending_ = Pending::None;
-                }
                 source->specialized = binding.conversation == status_.binding.conversation && specialized();
                 source->instructions = {};
             }
@@ -150,9 +146,9 @@ namespace ai::openai::codex::frontend {
             status_.binding = std::move(binding);
             source_ = std::move(source);
             status_.state = pending_ != Pending::None ? "draining" : "checking";
-            status_.reason.clear();
-            if (pending_ == Pending::Unresolved) {
-                refuse("creation unresolved, reconcile the thread ID before re-enabling");
+            status_.reason = creationUnresolved_ ? "creation unresolved" : "";
+            if (creating && creationUnresolved_) {
+                refuse("reconcile the thread ID before re-enabling");
             } else if (creating && !status_.binding.workspace.starts_with('/')) {
                 refuse("new conversation requires a separate absolute workspace");
             } else if (!status_.binding.valid() || source_->server.empty() || source_->operation.empty() ||
@@ -180,11 +176,10 @@ namespace ai::openai::codex::frontend {
                     const auto pending = std::exchange(pending_, Pending::None);
                     const auto code = response.jsonRpcErrorCode();
                     const bool lost = (code == -32020 && epoch != epoch_) || code == -32002;
-                    if ((consuming || creation || submission) && lost) {
-                        ++status_.uncertain;
-                    }
-                    if (creation && lost && pending == Pending::Creation) {
-                        pending_ = Pending::Unresolved;
+                    status_.uncertain += lost && (consuming || creation || submission);
+                    if (creation && lost) {
+                        creationUnresolved_ = true;
+                        status_.reason = "creation unresolved";
                     }
                     const bool current = epoch == epoch_ && authorized();
                     // A submitted operation can settle after revocation. Only its grant may rearm.
@@ -196,10 +191,10 @@ namespace ai::openai::codex::frontend {
                     if (!current) {
                         // A disarmed creation still has an identity. Never silently retry it on resume.
                         if constexpr (creation) {
-                            if (pending == Pending::Creation) {
+                            if (pending == Pending::Creation || (lost && status_.binding.conversation == "new")) {
                                 const bool known = response && created(response.thread().id().value_or(""));
                                 if (!known && authorized()) {
-                                    refuse("creation unresolved");
+                                    refuse("thread/start did not confirm a conversation");
                                 }
                             }
                         }
@@ -232,7 +227,7 @@ namespace ai::openai::codex::frontend {
                         } catch (...) {
                             if (epoch == epoch_ && authorized()) {
                                 if constexpr (creation) {
-                                    pending_ = Pending::Unresolved;
+                                    creationUnresolved_ = true;
                                     ++status_.uncertain;
                                 }
                                 refuse("invalid observation response");
@@ -293,6 +288,9 @@ namespace ai::openai::codex::frontend {
     }
 
     void Observations::discover() {
+        // The authorized start, read or cold resume has confirmed the selected ID before MCP discovery.
+        creationUnresolved_ = false;
+        status_.reason.clear();
         const auto& b = status_.binding;
         request<McpServerStatusList>({{"threadId", b.conversation}, {"serverName", source_->server}}, [this](const Json& result) {
             const bool found = std::ranges::any_of(result.at("data"), [this](const Json& server) {

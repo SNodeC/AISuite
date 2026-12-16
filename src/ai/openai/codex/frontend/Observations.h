@@ -89,10 +89,11 @@ namespace ai::openai::codex::frontend {
         std::shared_ptr<agent::ObservationReceiver> receiver_;
         std::uint64_t epoch_ = 0;
         std::uint64_t generation_ = 0;
-        enum class Pending { None, Request, Creation, Unresolved };
+        enum class Pending { None, Request, Creation };
         Pending pending_ = Pending::None;
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
+        bool creationUnresolved_ = false;
         struct ThreadTurns {
             std::map<std::string, bool> live; // True while cancellation is pending
             std::string lastTerminal;

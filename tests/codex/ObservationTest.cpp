@@ -4,6 +4,7 @@
 #include "ai/openai/codex/frontend/MqttSource.h"
 #include "core/SNodeC.h"
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <type_traits>
@@ -543,6 +544,145 @@ int main(int argc, char** argv) {
                 "the matching late creation retains the confirmed ID and procedure");
     events.disable();
     reply({{"thread", {{"id", "specialized"}, {"status", {{"type", "idle"}}}}}});
+
+    for (const std::string scenario : {"empty ID",
+                                       "no grant",
+                                       "refused read",
+                                       "wrong ID",
+                                       "malformed",
+                                       "revoked",
+                                       "replaced",
+                                       "new during read",
+                                       "lost read",
+                                       "cold refusal",
+                                       "cold mismatch",
+                                       "cold new",
+                                       "cold success",
+                                       "active",
+                                       "discovery failure",
+                                       "during loss"}) {
+        codex::frontend::CodexBridge recovering(send);
+        auto& reception = recovering.observations();
+        const auto& status = reception.status();
+        const auto first = requests.size();
+        const auto calls = [&](const std::string& method) {
+            return std::count_if(requests.begin() + first, requests.end(), [&](const Json& request) {
+                return request.at("method") == method;
+            });
+        };
+        const auto answer = [&](const Json& result) {
+            const auto id = requests.back().at("id");
+            recovering.receive({{"kind", "appserver"}, {"payload", {{"id", id}, {"result", result}}}});
+        };
+        const auto reject = [&] {
+            const auto id = requests.back().at("id");
+            recovering.receive({{"kind", "appserver"}, {"payload", protocol::jsonRpcError(id, -32602, "no such thread")}});
+        };
+        const auto idle = Json{{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}};
+        recovering.receive(protocol::connectionEvent("opened", "me", protocol::Role::Controller, 1));
+        recovering.receive(protocol::providerEvent("ready", 1, 2));
+        reception.enable(creating, fixture, "procedure A");
+        if (scenario == "during loss") {
+            reception.onChange([&](const auto&, const auto*) {
+                reception.onChange({});
+                reception.enable(creating, fixture, "procedure B");
+                test.expect(status.state == "draining", "a reentrant replacement waits for the admitted creation");
+            });
+        } else {
+            recovering.receive(protocol::providerEvent("disconnected", 1, 3));
+        }
+        recovering.receive(protocol::providerEvent("ready", 2, 4));
+        test.expect(calls("thread/start") == 1 && status.uncertain == 1 && !status.active() && !reception.specialized() &&
+                        status.reason.find("unresolved") != std::string::npos,
+                    scenario + ": lost creation counted once");
+        if (scenario == "empty ID" || scenario == "no grant" || scenario == "during loss") {
+            if (scenario == "no grant") {
+                recovering.receive(protocol::controllerEvent("other", 5));
+                reception.enable(binding, fixture);
+                recovering.receive(protocol::controllerEvent("me", 6));
+            } else if (scenario == "empty ID") {
+                reception.enable({}, fixture);
+            }
+            test.expect(status.state == "suspended" && requests.size() == first + 1, scenario + ": recovery refused locally");
+        } else {
+            reception.enable({.conversation = "alpha"}, fixture, "must never be reapplied");
+            test.expect(status.state == "checking" && status.reason.find("unresolved") != std::string::npos,
+                        scenario + ": the selected ID is still unconfirmed");
+            test.expect(requests.back().at("method") == "thread/read" && requests.back().at("params") == Json{{"threadId", "alpha"}},
+                        scenario + ": read only the operator-selected ID");
+            if (scenario.starts_with("cold")) {
+                answer({{"thread", {{"id", "alpha"}, {"status", {{"type", "notLoaded"}}}}}});
+                test.expect(requests.back().at("method") == "thread/resume" && requests.back().at("params") == Json{{"threadId", "alpha"}},
+                            scenario + ": cold recovery requires exact resume without a procedure");
+            }
+            if (scenario == "refused read" || scenario == "cold refusal") {
+                reject();
+            } else if (scenario == "wrong ID" || scenario == "cold mismatch") {
+                answer({{"thread", {{"id", "beta"}, {"status", {{"type", "idle"}}}}}});
+            } else if (scenario == "malformed") {
+                answer(Json::object());
+            } else if (scenario == "lost read") {
+                recovering.receive(protocol::providerEvent("ready", 3, 5));
+            } else if (scenario == "revoked") {
+                recovering.receive(protocol::controllerEvent("other", 5));
+                recovering.receive(protocol::controllerEvent("me", 6));
+                answer(idle);
+            } else if (scenario == "replaced") {
+                reception.enable(other, fixture);
+                test.expect(status.state == "draining" && calls("thread/read") == 1, "replacement drains the previous read");
+                answer(idle);
+                test.expect(calls("thread/read") == 2 && requests.back().at("params") == Json{{"threadId", "beta"}},
+                            "late read cannot confirm a replacement ID");
+                reject();
+            } else if (scenario == "new during read" || scenario == "cold new") {
+                reception.enable(creating, fixture, "procedure B");
+                test.expect(!status.active() && calls("thread/start") == 1, scenario + ": immediately refuse new during recovery");
+                answer(idle);
+            } else {
+                if (scenario == "active") {
+                    answer({{"thread", {{"id", "alpha"}, {"status", {{"type", "active"}}}}}});
+                } else {
+                    answer(idle);
+                }
+                test.expect(requests.back().at("method") == "mcpServerStatus/list" &&
+                                requests.back().at("params").at("threadId") == "alpha" && !reception.specialized() && status.reason.empty(),
+                            scenario + ": a confirmed ID carries no evidence of the original procedure");
+                if (scenario == "discovery failure") {
+                    reject();
+                    test.expect(!status.active() && calls("mcpServer/tool/call") == 0, "discovery failure after identity confirmation");
+                } else {
+                    answer({{"data", {{{"name", "fixture"}, {"tools", {{"next", Json::object()}}}}}}});
+                    test.expect(status.state == "receiving" && requests.back().at("params").at("tool") == "next" &&
+                                    requests.back().at("params").at("threadId") == "alpha",
+                                scenario + ": reception resumes on the confirmed conversation");
+                    answer(sample("recovered"));
+                    test.expect(status.accepted == 1 && status.started == 0 && status.binding.conversation == "alpha",
+                                scenario + ": the confirmed binding accepts a real sample without inference");
+                    reception.disable();
+                }
+            }
+        }
+        const bool confirmed = scenario == "cold success" || scenario == "active" || scenario == "discovery failure";
+        test.expect(confirmed || (status.state == "suspended" && status.reason.find("unresolved") != std::string::npos),
+                    scenario + ": failed recovery exposes the unresolved creation before any retry");
+        const auto startsBeforeRetry = calls("thread/start");
+        test.expect(startsBeforeRetry == 1 && status.uncertain == 1, scenario + ": recovery itself never creates a conversation");
+        reception.enable(creating, fixture, scenario == "empty ID" ? "procedure A" : "procedure B");
+        if (confirmed) {
+            test.expect(calls("thread/start") == 2 && requests.back().at("params").at("developerInstructions") == "procedure B" &&
+                            status.state == "checking" && !reception.specialized(),
+                        scenario + ": an intentional creation is possible after confirmation");
+        } else {
+            const auto attempts = calls("thread/start");
+            test.expect(attempts == 1, "lost creation, " + scenario + ", new: thread/start count = " + std::to_string(attempts));
+            const auto refused = status.refused;
+            reception.enable(creating, fixture, "procedure A");
+            test.expect(calls("thread/start") == 1 && calls("mcpServerStatus/list") == 0 && calls("mcpServer/tool/call") == 0 &&
+                            status.state == "suspended" && status.reason.find("unresolved") != std::string::npos && status.uncertain == 1 &&
+                            status.refused == refused + 1 && !reception.specialized(),
+                        scenario + ": refusals preserve a single unresolved outcome without consumption");
+        }
+    }
 
     bool generationReady = false;
     armFixture();
