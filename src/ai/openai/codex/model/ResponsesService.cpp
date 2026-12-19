@@ -5,7 +5,6 @@
 #include "ai/openai/codex/model/ResponsesAdapter.h"
 #include "core/pipe/Source.h"
 #include "net/config/ConfigInstance.h"
-#include <net/in/stream/legacy/SocketServer.h>
 #include "web/http/ConfigHttpParser.h"
 #include "web/http/server/ConfigHttpServer.h"
 #include "web/http/server/Response.h"
@@ -15,9 +14,8 @@
 #include <array>
 #include <cerrno>
 #include <exception>
-#include <nlohmann/detail/json_ref.hpp>
+#include <net/in/stream/legacy/SocketServer.h>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <stdexcept>

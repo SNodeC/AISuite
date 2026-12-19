@@ -2,12 +2,15 @@
 #include "ai/openai/codex/frontend/Observations.h"
 
 #include "ai/openai/codex/frontend/CodexBridge.h"
+#include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
 #include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <ranges>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace ai::openai::codex::frontend {

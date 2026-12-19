@@ -14,6 +14,7 @@
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 #include "core/SNodeC.h"
 #include "core/timer/Timer.h"
+
 #include <net/in/stream/legacy/SocketClient.h>
 #include <net/in/stream/legacy/SocketServer.h>
 #include <net/in6/stream/legacy/SocketClient.h>
@@ -32,11 +33,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
-#include <map>
 #include <netinet/in.h>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <string_view>
 #include <unistd.h>
@@ -268,11 +266,11 @@ namespace {
         scenario.sdk = &sdk;
         sdk.onRawJson([&scenario](codex::protocol::AppServerDirection direction, const nlohmann::json& message) {
             tests::codex::traceCommunication(name(scenario.transport),
-                                              "frontend-sdk",
-                                              direction == codex::protocol::AppServerDirection::ToAppServer ? "client-to-bridge"
-                                                                                                             : "bridge-to-client",
-                                              "raw-app-server-json",
-                                              message);
+                                             "frontend-sdk",
+                                             direction == codex::protocol::AppServerDirection::ToAppServer ? "client-to-bridge"
+                                                                                                           : "bridge-to-client",
+                                             "raw-app-server-json",
+                                             message);
             direction == codex::protocol::AppServerDirection::ToAppServer ? ++scenario.rawOutbound : ++scenario.rawInbound;
         });
         sdk.onBridgeEvent([&scenario](const nlohmann::json& event) {
@@ -281,8 +279,7 @@ namespace {
                 core::EventReceiver::atNextTick([&scenario] {
                     scenario.begin();
                 });
-            } else if (event.value("kind", std::string{}) == "bridge.provider" &&
-                       event.value("state", std::string{}) == "ready") {
+            } else if (event.value("kind", std::string{}) == "bridge.provider" && event.value("state", std::string{}) == "ready") {
                 core::EventReceiver::atNextTick([&scenario] {
                     scenario.begin();
                 });
@@ -333,7 +330,9 @@ namespace {
             [&scenario] {
                 scenario.providerReady = true;
             },
-            [&scenario](std::string reason) { scenario.fail(std::move(reason)); });
+            [&scenario](std::string reason) {
+                scenario.fail(std::move(reason));
+            });
         scenario.workingDirectory = realProvider->codexHome();
         scenario.test.expect(realProvider->start(), std::string(name(scenario.transport)) + " starts a real Codex app-server");
     }
@@ -408,10 +407,10 @@ namespace {
 
             server.listen(listenAddress, [&](const Address& bound, core::socket::State state) {
                 tests::codex::traceCommunication(name(transport),
-                                                  "server-listener",
-                                                  "lifecycle",
-                                                  "listen-result",
-                                                  {{"address", bound.toString()}, {"state", state.what()}});
+                                                 "server-listener",
+                                                 "lifecycle",
+                                                 "listen-result",
+                                                 {{"address", bound.toString()}, {"state", state.what()}});
                 if (state != core::socket::State::OK || bound.getPort() == 0) {
                     scenario.fail(std::string(name(transport)) + " listener failed: " + state.what());
                     return;
@@ -441,8 +440,7 @@ namespace {
 
         test.expect(eventLoopResult == 0 && scenario.completed && !scenario.failed && !scenario.timedOut,
                     std::string(name(transport)) + " completes its bounded production-shape lifecycle");
-        test.expect(scenario.connected == 1 &&
-                        (scenario.realAppServer || scenario.providerRequests == scenario.expectedResponses) &&
+        test.expect(scenario.connected == 1 && (scenario.realAppServer || scenario.providerRequests == scenario.expectedResponses) &&
                         scenario.responses == scenario.expectedResponses && scenario.notifications == 1,
                     std::string(name(transport)) + " connects once and completes every expected asynchronous callback");
         test.expect(scenario.rawOutbound == scenario.expectedResponses &&
@@ -452,10 +450,7 @@ namespace {
         return test.result();
     }
 
-    int runUnix(char* argv[],
-                tests::codex::TestHarness& test,
-                const std::string& path,
-                const std::string& realAppServerExecutable) {
+    int runUnix(char* argv[], tests::codex::TestHarness& test, const std::string& path, const std::string& realAppServerExecutable) {
         static_cast<void>(::unlink(path.c_str()));
         core::SNodeC::init(1, argv);
         Scenario scenario(test, Transport::Unix, !realAppServerExecutable.empty());

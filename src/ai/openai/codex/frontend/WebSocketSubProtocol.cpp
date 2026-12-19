@@ -11,7 +11,6 @@
 
 #include <exception>
 #include <iostream>
-#include <map>
 #include <nlohmann/json.hpp>
 
 namespace ai::openai::codex::frontend {

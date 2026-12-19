@@ -5,10 +5,14 @@
 #include "ai/agent/Observation.h"
 
 #include <core/timer/Timer.h>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace ai::openai::codex::frontend {

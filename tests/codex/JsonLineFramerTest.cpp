@@ -8,11 +8,10 @@
 #include "TestHarness.h"
 
 #include <cstddef>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -51,17 +50,14 @@ int main() {
         callbackBoundary.consume(
             "{\"valid\":true}\n{\"tail\":2}\n",
             [](nlohmann::json) {
-                throw nlohmann::json::type_error::create(
-                    302, "application callback failure", nullptr);
+                throw nlohmann::json::type_error::create(302, "application callback failure", nullptr);
             },
             onError);
     } catch (const nlohmann::json::exception&) {
         callbackThrew = true;
     }
-    test.expect(callbackThrew && !callbackBoundary.failed(),
-                "application JSON exceptions propagate without poisoning framing");
-    test.expect(callbackBoundary.consume("{}\n", onMessage, onError),
-                "framing remains usable after an application callback failure");
+    test.expect(callbackThrew && !callbackBoundary.failed(), "application JSON exceptions propagate without poisoning framing");
+    test.expect(callbackBoundary.consume("{}\n", onMessage, onError), "framing remains usable after an application callback failure");
 
     test.expect(messages.size() == 4 && messages[2].value("tail", 0) == 2, "unsent tail survives callback failure");
     fragmented.reset();

@@ -46,9 +46,14 @@ class BridgeStdio(unittest.TestCase):
 
     @staticmethod
     def close(child):
-        if child.poll() is None:
-            child.terminate()
-        child.communicate(timeout=5)
+        with child:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
 
     def diagnostics(self):
         return os.pread(self.log.fileno(), os.fstat(self.log.fileno()).st_size, 0)
@@ -69,12 +74,22 @@ class BridgeStdio(unittest.TestCase):
         self.read(kind="bridge.provider", state="ready")
         self.assertFalse((self.runtime / "codex-bridge.sock").exists())
 
+    def only_child(self, parent, program):
+        children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+        self.assertEqual(len(children), 1)
+        pid = int(children[0])
+        process = Path(f"/proc/{pid}")
+        self.assertIn(os.fsencode(program), (process / "cmdline").read_bytes().split(b"\0"))
+        # Under user-mode emulation /exe names the interpreter. Check the loaded file's identity.
+        image = os.stat(program)
+        device = f"{os.major(image.st_dev):02x}:{os.minor(image.st_dev):02x}"
+        with (process / "maps").open("rb") as mappings:
+            self.assertIn([device.encode(), str(image.st_ino).encode()], (row.split(None, 5)[3:5] for row in mappings))
+        return pid
+
     def ready(self, stream):
         self.connected(stream)
-        children = Path(f"/proc/{self.child.pid}/task/{self.child.pid}/children").read_text().split()
-        self.assertEqual(len(children), 1)
-        self.pid = int(children[0])
-        self.assertTrue(Path(f"/proc/{self.pid}/exe").samefile(self.provider))
+        self.pid = self.only_child(self.child.pid, self.provider)
 
     def exchange(self, writer, wire="stdio-jsonl"):
         def send(**message):
@@ -97,27 +112,21 @@ class BridgeStdio(unittest.TestCase):
             self.assertIn("kind", json.loads(line))
 
     def controller(self, *args):
-        program = self.root / """owned bridge's "quoted" $name"""
-        program.symlink_to(sys.argv[1])
-        child = [str(program), "--config-file", "/dev/null", "--daemonize=false", *self.options]
+        self.bridge = self.root / """owned bridge's "quoted" $name"""
+        self.bridge.symlink_to(sys.argv[1])
+        child = [str(self.bridge), "--config-file", "/dev/null", "--daemonize=false", *self.options]
         return [sys.argv[3], "--config-file", "/dev/null", "codex-controller", "--json", *args,
                 "codex-controller-unix", "--disabled=true", "codex-controller-stdio", "--disabled=false",
                 "remote", "--exec", " ".join(json.dumps(arg) for arg in child)]
 
     def hierarchy(self):
         self.connected(self.child.stdout)
-        ids = []
-        pid = self.child.pid
-        for exe in (sys.argv[1], self.provider):
-            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-            self.assertEqual(len(children), 1)
-            pid = int(children[0])
-            self.assertTrue(Path(f"/proc/{pid}/exe").samefile(exe))
-            ids.append(pid)
+        bridge = self.only_child(self.child.pid, self.bridge)
+        provider = self.only_child(bridge, self.provider)
         self.child.stdin.write(b"threads\n")
         response = self.read(kind="appserver")["payload"]
         self.assertEqual(response["result"]["wire"], "stdio-jsonl")
-        return ids
+        return bridge, provider
 
     def test_controller_reconnect_quit(self):
         self.launch(self.controller())

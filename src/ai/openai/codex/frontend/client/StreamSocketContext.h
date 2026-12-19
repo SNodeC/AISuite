@@ -33,11 +33,13 @@ namespace ai::openai::codex::frontend::client {
         void close(std::string_view reason) noexcept override;
 
     private:
+        using core::socket::stream::SocketContext::close;
+
         void onConnected() override;
         void onDisconnected() override;
         std::size_t onReceivedFromPeer() override;
         bool onSignal(int signal) override;
-        void detach(std::string reason) noexcept;
+        void detachFromClient(std::string reason) noexcept;
 
         ClientConnection& connection_;
         protocol::JsonLineFramer framer_;

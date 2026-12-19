@@ -14,10 +14,7 @@
 
 #include <cstddef>
 #include <functional>
-#include <map>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <string>
 #include <utility>
@@ -78,11 +75,11 @@ int main(int argc, char* argv[]) {
         bridge::CodexBridge router;
         router.onRawJson([&scenario](codex::protocol::AppServerDirection direction, const nlohmann::json& message) {
             tests::codex::traceCommunication("Provider stdio",
-                                              "backend-sdk",
-                                              direction == codex::protocol::AppServerDirection::ToAppServer ? "bridge-to-provider"
-                                                                                                             : "provider-to-bridge",
-                                              "raw-app-server-json",
-                                              message);
+                                             "backend-sdk",
+                                             direction == codex::protocol::AppServerDirection::ToAppServer ? "bridge-to-provider"
+                                                                                                           : "provider-to-bridge",
+                                             "raw-app-server-json",
+                                             message);
             direction == codex::protocol::AppServerDirection::ToAppServer ? ++scenario.rawOutbound : ++scenario.rawInbound;
         });
         router.onThreadNameUpdated([&scenario](v2::ThreadNameUpdatedNotification& notification) {

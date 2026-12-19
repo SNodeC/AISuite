@@ -8,19 +8,15 @@
 #include "ai/openai/codex/provider/StdioAppServer.h"
 #include "ai/providers/anthropic/AnthropicProvider.h"
 
-#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <functional>
-#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -271,8 +267,12 @@ int main() {
         test.expect(events.size() == size, "no events after cancel");
     });
     run("assistant message phases", [&] {
-        for (const auto reason : {n::StopReason::EndTurn, n::StopReason::StopSequence, n::StopReason::Refusal,
-                                  n::StopReason::ToolUse, n::StopReason::OutputLimit, n::StopReason::Pause}) {
+        for (const auto reason : {n::StopReason::EndTurn,
+                                  n::StopReason::StopSequence,
+                                  n::StopReason::Refusal,
+                                  n::StopReason::ToolUse,
+                                  n::StopReason::OutputLimit,
+                                  n::StopReason::Pause}) {
             std::vector<Json> events;
             c::ResponsesStream stream(c::parseResponsesRequest(request()), "resp_phases", [&](const Json& e) {
                 events.push_back(e);

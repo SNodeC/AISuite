@@ -37,6 +37,8 @@ namespace ai::openai::codex::frontend {
         void close(std::string_view reason) override;
 
     private:
+        using core::socket::stream::SocketContext::close;
+
         void onConnected() override;
         void onDisconnected() override;
         std::size_t onReceivedFromPeer() override;

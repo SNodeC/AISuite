@@ -14,9 +14,6 @@
 #include "express/legacy/in6/WebApp.h"
 #include "express/legacy/un/WebApp.h"
 #include "net/config/ConfigInstance.h"
-#include <net/in/stream/legacy/SocketClient.h>
-#include <net/in6/stream/legacy/SocketClient.h>
-#include <net/un/stream/legacy/SocketClient.h>
 #include "utils/base64.h"
 #include "web/http/ConfigHttpParser.h"
 #include "web/http/ConfigWebSocket.h"
@@ -30,10 +27,11 @@
 
 #include <cstddef>
 #include <iostream>
+#include <net/in/stream/legacy/SocketClient.h>
+#include <net/in6/stream/legacy/SocketClient.h>
+#include <net/un/stream/legacy/SocketClient.h>
 #include <netinet/in.h>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <string_view>
 #include <unistd.h>
@@ -306,16 +304,16 @@ namespace {
         linkFakeAppServer(scenario);
         webApp.get("/", [&scenario](const std::shared_ptr<express::Request>& request, const std::shared_ptr<express::Response>& response) {
             tests::codex::traceCommunication(transportName(scenario.transport),
-                                              "fake-app-server",
-                                              "bridge-to-provider",
-                                              "http-upgrade-request",
-                                              {{"url", request->url}});
+                                             "fake-app-server",
+                                             "bridge-to-provider",
+                                             "http-upgrade-request",
+                                             {{"url", request->url}});
             response->upgrade(request, [&scenario](const std::string& selected) {
                 tests::codex::traceCommunication(transportName(scenario.transport),
-                                                  "fake-app-server",
-                                                  "provider-to-bridge",
-                                                  "http-upgrade-response",
-                                                  {{"selectedProtocol", selected}});
+                                                 "fake-app-server",
+                                                 "provider-to-bridge",
+                                                 "http-upgrade-response",
+                                                 {{"selectedProtocol", selected}});
                 if (selected != WebSocketUpgrade) {
                     scenario.fail(std::string(transportName(scenario.transport)) + " failed to select WebSocket protocol");
                 }
@@ -326,11 +324,11 @@ namespace {
     void configureBackend(bridge::CodexBridge& router, Scenario& scenario) {
         router.onRawJson([&scenario](codex::protocol::AppServerDirection direction, const nlohmann::json& message) {
             tests::codex::traceCommunication(transportName(scenario.transport),
-                                              "backend-sdk",
-                                              direction == codex::protocol::AppServerDirection::ToAppServer ? "bridge-to-provider"
-                                                                                                             : "provider-to-bridge",
-                                              "raw-app-server-json",
-                                              message);
+                                             "backend-sdk",
+                                             direction == codex::protocol::AppServerDirection::ToAppServer ? "bridge-to-provider"
+                                                                                                           : "provider-to-bridge",
+                                             "raw-app-server-json",
+                                             message);
             direction == codex::protocol::AppServerDirection::ToAppServer ? ++scenario.rawOutbound : ++scenario.rawInbound;
         });
         router.onThreadNameUpdated([&scenario](v2::ThreadNameUpdatedNotification& notification) {
@@ -500,10 +498,10 @@ int main(int argc, char* argv[]) {
                     webApp.listen(net::in::SocketAddress("127.0.0.1", 0),
                                   [&httpClient, &scenario](const net::in::SocketAddress& bound, core::socket::State state) {
                                       tests::codex::traceCommunication(transportName(scenario.transport),
-                                                                        "provider-listener",
-                                                                        "lifecycle",
-                                                                        "listen-result",
-                                                                        {{"address", bound.toString()}, {"state", state.what()}});
+                                                                       "provider-listener",
+                                                                       "lifecycle",
+                                                                       "listen-result",
+                                                                       {{"address", bound.toString()}, {"state", state.what()}});
                                       if (state != core::socket::State::OK || bound.getPort() == 0) {
                                           scenario.fail(std::string(transportName(scenario.transport)) +
                                                         " listener failed: " + state.what());
@@ -530,10 +528,10 @@ int main(int argc, char* argv[]) {
                     webApp.listen(net::in6::SocketAddress("::1", 0),
                                   [&httpClient, &scenario](const net::in6::SocketAddress& bound, core::socket::State state) {
                                       tests::codex::traceCommunication(transportName(scenario.transport),
-                                                                        "provider-listener",
-                                                                        "lifecycle",
-                                                                        "listen-result",
-                                                                        {{"address", bound.toString()}, {"state", state.what()}});
+                                                                       "provider-listener",
+                                                                       "lifecycle",
+                                                                       "listen-result",
+                                                                       {{"address", bound.toString()}, {"state", state.what()}});
                                       if (state != core::socket::State::OK || bound.getPort() == 0) {
                                           scenario.fail(std::string(transportName(scenario.transport)) +
                                                         " listener failed: " + state.what());

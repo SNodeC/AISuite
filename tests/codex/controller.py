@@ -185,10 +185,15 @@ class Controller(unittest.TestCase):
                 path.write_bytes(text)
             self.command("new -- question")
             self.barrier()
+        with path.open("wb") as file:
+            file.truncate(1 << 32)
+        self.command("new -- question")
+        self.barrier()
         self.command("quit")
         output, _ = self.child.communicate(timeout=4)
         errors = [json.loads(line)["message"] for line in output.splitlines() if '"client.error"' in line]
-        self.assertEqual(len(errors), 5)
+        self.assertEqual(len(errors), 6)
+        self.assertIn("exceeds the bridge frame limit", errors[-1])
         self.assertTrue(all("--instructions-file" in error and str(path) in error for error in errors))
         self.assertNotIn("private", output)
 

@@ -3,13 +3,10 @@
 
 #include "TestHarness.h"
 #include "ai/agent/Agent.h"
+#include "ai/agent/Runtime.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
 
-#include <cmath>
-#include <map>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <utility>
 #include <variant>

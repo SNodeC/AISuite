@@ -6,12 +6,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
-#include <stdlib.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>

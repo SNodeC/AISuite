@@ -16,11 +16,13 @@
 #include "core/timer/Timer.h"
 #include "express/legacy/in/WebApp.h"
 #include "express/legacy/in6/WebApp.h"
+
 #include <net/in/stream/legacy/SocketClient.h>
 #include <net/in6/stream/legacy/SocketClient.h>
 #if defined(AISUITE_CODEX_TEST_WEBSOCKET_TLS)
 #include "express/tls/in/WebApp.h"
 #include "express/tls/in6/WebApp.h"
+
 #include <net/in/stream/tls/SocketClient.h>
 #include <net/in6/stream/tls/SocketClient.h>
 #endif
@@ -34,9 +36,7 @@
 #include <cstddef>
 #include <iostream>
 #include <netinet/in.h>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <string_view>
 #include <unistd.h>
@@ -185,8 +185,7 @@ namespace {
             }
             v2::ThreadListParams params({{"cursor", std::string(name(transport))}, {"limit", 4}});
             sdk->threadList(params, [this](v2::ThreadListResponse& response) {
-                tests::codex::traceCommunication(
-                    name(transport), "typed-callback", "provider-to-client", "thread/list", response.getRaw());
+                tests::codex::traceCommunication(name(transport), "typed-callback", "provider-to-client", "thread/list", response.getRaw());
                 test.expect(response && response.nextCursor() == std::optional<std::string>{std::string(name(transport)) + "-response"},
                             std::string(name(transport)) + " completes a typed thread/list callback");
                 test.expect(response.getRaw().at("result").value("wire", std::string{}) == "websocket",
@@ -300,8 +299,11 @@ namespace {
                     router,
                     realAppServerExecutable,
                     std::string(name(transport)),
-                    [] {},
-                    [&scenario](std::string reason) { scenario.fail(std::move(reason)); });
+                    [] {
+                    },
+                    [&scenario](std::string reason) {
+                        scenario.fail(std::move(reason));
+                    });
                 scenario.workingDirectory = realProvider->codexHome();
                 test.expect(realProvider->start(), std::string(name(transport)) + " starts a real Codex app-server");
             }
@@ -310,17 +312,16 @@ namespace {
             scenario.sdk = &sdk;
             sdk.onRawJson([&scenario](codex::protocol::AppServerDirection direction, const nlohmann::json& message) {
                 tests::codex::traceCommunication(name(scenario.transport),
-                                                  "frontend-sdk",
-                                                  direction == codex::protocol::AppServerDirection::ToAppServer ? "client-to-bridge"
-                                                                                                                 : "bridge-to-client",
-                                                  "raw-app-server-json",
-                                                  message);
+                                                 "frontend-sdk",
+                                                 direction == codex::protocol::AppServerDirection::ToAppServer ? "client-to-bridge"
+                                                                                                               : "bridge-to-client",
+                                                 "raw-app-server-json",
+                                                 message);
                 direction == codex::protocol::AppServerDirection::ToAppServer ? ++scenario.rawOutbound : ++scenario.rawInbound;
             });
             sdk.onBridgeEvent([&scenario](const nlohmann::json& event) {
                 tests::codex::traceCommunication(name(scenario.transport), "frontend-sdk", "bridge-to-client", "bridge-telemetry", event);
-                if (event.value("kind", std::string{}) == "bridge.provider" &&
-                    event.value("state", std::string{}) == "ready") {
+                if (event.value("kind", std::string{}) == "bridge.provider" && event.value("state", std::string{}) == "ready") {
                     scenario.providerReady = true;
                 }
                 if (event.value("kind", std::string{}) == "bridge.connection" && event.value("event", std::string{}) == "opened") {
@@ -421,10 +422,10 @@ namespace {
 
             webApp.listen(listenAddress, [&](const Address& bound, core::socket::State state) {
                 tests::codex::traceCommunication(name(transport),
-                                                  "websocket-listener",
-                                                  "lifecycle",
-                                                  "listen-result",
-                                                  {{"address", bound.toString()}, {"state", state.what()}});
+                                                 "websocket-listener",
+                                                 "lifecycle",
+                                                 "listen-result",
+                                                 {{"address", bound.toString()}, {"state", state.what()}});
                 if (state != core::socket::State::OK || bound.getPort() == 0) {
                     scenario.fail(std::string(name(transport)) + " listener failed: " + state.what());
                     return;

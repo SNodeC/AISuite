@@ -12,10 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
-#include <map>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <string>
 #include <utility>
@@ -55,40 +52,40 @@ int main(int argc, char** argv) {
         if (!connected)
             return;
         using Init = codex::generated::client_requests::Initialize;
-        bridge.initialize(
-            Init::Params(nlohmann::json{{"clientInfo", {{"name", "aisuite_model_test"}, {"version", "1"}}}}),
-            [&](Init::Response& response) {
-                if (!response) {
-                    test.expect(false, "Codex initialize accepted");
-                    core::SNodeC::stop();
-                    return;
-                }
-                bridge.initialized();
-                bridge.setAppServerReady();
-                bridge.modelList(
-                    codex::generated::v2::ModelListParams(nlohmann::json{{"includeHidden", false}}),
-                    [&](codex::generated::v2::ModelListResponse& list) {
-                        if (!list) {
-                            test.expect(false, "Codex model/list accepted");
-                            core::SNodeC::stop();
-                            return;
-                        }
-                        for (const auto& model : list.getPayload().at("data"))
-                            if (model.value("model", "") == "test-configured-model")
-                                listed = true;
-                        test.expect(listed, "real Codex discovers AISuite registered model without OpenAI login");
-                        bridge.threadStart(codex::generated::v2::ThreadStartParams(
-                                               {{"model", "test-configured-model"}, {"modelProvider", "anthropic"}, {"cwd", temp}}),
-                                           [&](codex::generated::v2::ThreadStartResponse& thread) {
-                                               completed = static_cast<bool>(thread);
-                                               test.expect(completed && thread.getPayload().value("modelProvider", "") == "anthropic",
-                                                           "real Codex creates thread with independent provider selection");
-                                               if (!thread)
-                                                   std::cerr << thread.jsonRpcErrorMessage().value_or("unknown thread error") << '\n';
-                                               core::SNodeC::stop();
-                                           });
-                    });
-            });
+        bridge.initialize(Init::Params(nlohmann::json{{"clientInfo", {{"name", "aisuite_model_test"}, {"version", "1"}}}}),
+                          [&](Init::Response& response) {
+                              if (!response) {
+                                  test.expect(false, "Codex initialize accepted");
+                                  core::SNodeC::stop();
+                                  return;
+                              }
+                              bridge.initialized();
+                              bridge.setAppServerReady();
+                              bridge.modelList(
+                                  codex::generated::v2::ModelListParams(nlohmann::json{{"includeHidden", false}}),
+                                  [&](codex::generated::v2::ModelListResponse& list) {
+                                      if (!list) {
+                                          test.expect(false, "Codex model/list accepted");
+                                          core::SNodeC::stop();
+                                          return;
+                                      }
+                                      for (const auto& model : list.getPayload().at("data"))
+                                          if (model.value("model", "") == "test-configured-model")
+                                              listed = true;
+                                      test.expect(listed, "real Codex discovers AISuite registered model without OpenAI login");
+                                      bridge.threadStart(
+                                          codex::generated::v2::ThreadStartParams(
+                                              {{"model", "test-configured-model"}, {"modelProvider", "anthropic"}, {"cwd", temp}}),
+                                          [&](codex::generated::v2::ThreadStartResponse& thread) {
+                                              completed = static_cast<bool>(thread);
+                                              test.expect(completed && thread.getPayload().value("modelProvider", "") == "anthropic",
+                                                          "real Codex creates thread with independent provider selection");
+                                              if (!thread)
+                                                  std::cerr << thread.jsonRpcErrorMessage().value_or("unknown thread error") << '\n';
+                                              core::SNodeC::stop();
+                                          });
+                                  });
+                          });
     });
     codex::provider::StdioAppServer endpoint(bridge, std::move(options));
     test.expect(endpoint.start(), "production stdio runtime started");

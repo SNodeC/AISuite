@@ -30,7 +30,6 @@
 
 #include <exception>
 #include <iostream>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -43,13 +42,12 @@ namespace apps::codex_bridge {
 
     class ProviderApplication::Runtime : public ai::agent::Runtime {
     public:
-        virtual ~Runtime() = default;
-        virtual bool start() = 0;
-        virtual void stop() noexcept = 0;
         virtual bool connected() const noexcept = 0;
+
         bool failed() const noexcept {
             return failed_;
         }
+
         void fail() noexcept {
             if (core::SNodeC::state() == core::State::RUNNING) {
                 failed_ = true;

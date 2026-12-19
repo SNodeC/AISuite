@@ -10,7 +10,6 @@
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
 #include "apps/codex-bridge/WebSocketApplication.h"
 #endif
-#include "core/EventReceiver.h"
 #include "core/SNodeC.h"
 #include "core/file/File.h"
 #if defined(AISUITE_CODEX_FRONTEND_WEBSOCKET)
@@ -24,7 +23,11 @@
 #include "web/http/ConfigWebSocket.h"
 #include "web/http/server/ConfigHttpServer.h"
 #endif
+#include <core/socket/stream/stdio/DescriptorOwnership.h>
 #include <net/in/stream/legacy/SocketServer.h>
+#include <net/stdio/config/ConfigAddress.h>
+#include <net/stdio/phy/stream/PhysicalSocket.h>
+#include <net/stdio/stream/config/ConfigServer.h>
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
 #include <net/in/stream/tls/SocketServer.h>
 #endif

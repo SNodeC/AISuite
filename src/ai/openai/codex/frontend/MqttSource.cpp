@@ -4,6 +4,11 @@
 #include "ai/openai/codex/frontend/Observations.h"
 
 #include <algorithm>
+#include <compare>
+#include <cstdint>
+#include <functional>
+#include <nlohmann/json.hpp>
+#include <ranges>
 #include <utils/base64.h>
 
 namespace ai::openai::codex::frontend {

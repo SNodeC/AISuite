@@ -53,6 +53,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         $<$<AND:$<CXX_COMPILER_ID:Clang>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,16.0>>:-Wno-unsafe-buffer-usage>
         $<$<AND:$<CXX_COMPILER_ID:Clang>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,18.0>>:-Wno-switch-default>
     )
+
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION
+                                                  MATCHES "^23([.]|$)"
+    )
+        # Header-only interfaces and false positives from Clang 23 lifetime
+        # analysis.
+        add_compile_options(
+            -Wno-weak-vtables -Wno-lifetime-safety-suggestions
+            -Wno-lifetime-safety-invalidation
+        )
+    endif()
 endif()
 
 if(AISUITE_ENABLE_ASAN)

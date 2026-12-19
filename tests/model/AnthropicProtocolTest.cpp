@@ -5,17 +5,13 @@
 #include "ai/model/Provider.h"
 #include "ai/providers/anthropic/AnthropicProvider.h"
 
-#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <string_view>
 #include <utility>

@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
+#include "ai/agent/Observation.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
+#include "ai/openai/codex/frontend/Observations.h"
 #include "ai/openai/codex/frontend/client/ClientConnection.h"
 #include "ai/openai/codex/frontend/client/StreamSocketContextFactory.h"
 #include "ai/openai/codex/protocol/RuntimePaths.h"
@@ -16,9 +18,11 @@
 #include "apps/codex-controller/StdinReader.h"
 #include "core/SNodeC.h"
 
+#include <cstdlib>
 #include <net/in/stream/legacy/SocketClient.h>
 #include <net/in6/stream/legacy/SocketClient.h>
 #include <net/stdio/stream/Client.h>
+#include <net/stdio/stream/config/ConfigClient.h>
 #include <net/un/stream/legacy/SocketClient.h>
 #if defined(AISUITE_CODEX_FRONTEND_TLS)
 #include <net/in/stream/tls/SocketClient.h>
@@ -30,10 +34,8 @@
 #endif
 #include "utils/Config.h"
 
-#include <cstddef>
 #include <exception>
 #include <iostream>
-#include <sys/wait.h>
 #include <utility>
 #include <variant>
 

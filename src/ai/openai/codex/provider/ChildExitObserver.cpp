@@ -10,11 +10,14 @@
 #include <Log.h>
 #include <cerrno>
 #include <csignal>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
+#include <string>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <utility>
+#include <utils/Timeval.h>
 
 namespace ai::openai::codex::provider {
 

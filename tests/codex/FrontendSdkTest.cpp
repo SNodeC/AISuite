@@ -9,14 +9,10 @@
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -51,13 +47,13 @@ namespace {
             : calls(calls) {
         }
 
-        Diagnostic(const Diagnostic& other)
+        [[noreturn]] Diagnostic(const Diagnostic& other)
             : calls(other.calls) {
             throw std::runtime_error("registered diagnostic must not be copied");
         }
         Diagnostic(Diagnostic&&) = default;
 
-        void operator()(ai::openai::codex::protocol::AppServerDirection, const nlohmann::json&) {
+        [[noreturn]] void operator()(ai::openai::codex::protocol::AppServerDirection, const nlohmann::json&) {
             ++calls;
             throw std::runtime_error("diagnostic failed");
         }
@@ -84,11 +80,11 @@ int main() {
     frontend::CodexBridge sdk({});
     sdk.onRawJson([&](auto direction, const nlohmann::json& message) {
         tests::codex::traceCommunication("FrontendSdk",
-                                          "frontend-sdk",
-                                          direction == ai::openai::codex::protocol::AppServerDirection::ToAppServer ? "to-app-server"
-                                                                                                                     : "from-app-server",
-                                          "raw-json",
-                                          message);
+                                         "frontend-sdk",
+                                         direction == ai::openai::codex::protocol::AppServerDirection::ToAppServer ? "to-app-server"
+                                                                                                                   : "from-app-server",
+                                         "raw-json",
+                                         message);
         if (direction == ai::openai::codex::protocol::AppServerDirection::ToAppServer) {
             ++rawOutbound;
         } else {
@@ -125,11 +121,7 @@ int main() {
     connection.receive(
         endpoint, {{"kind", "bridge.connection"}, {"event", "opened"}, {"connectionId", "frontend-7"}, {"role", "observer"}, {"seq", 1}});
     connection.receive(endpoint, {{"kind", "bridge.controller"}, {"controllerConnectionId", "frontend-7"}, {"seq", 2}});
-    connection.receive(endpoint,
-                       {{"kind", "bridge.provider"},
-                        {"state", "ready"},
-                        {"providerGeneration", 1},
-                        {"seq", 3}});
+    connection.receive(endpoint, {{"kind", "bridge.provider"}, {"state", "ready"}, {"providerGeneration", 1}, {"seq", 3}});
     test.expect(sdk.connectionId() == std::optional<std::string>{"frontend-7"} && sdk.isController(),
                 "bridge telemetry establishes identity and controller role");
 
@@ -164,8 +156,8 @@ int main() {
     });
     test.expect(endpoint.sent.back().at("payload").at("params") == nlohmann::json{{"cwd", "/tmp"}},
                 "thread/start sends cwd as a JSON object through the production SDK");
-    const nlohmann::json appServerResponseWithoutVersion{
-        {"id", startRequestId}, {"result", {{"thread", {{"id", "thread-from-real-envelope"}}}}}};
+    const nlohmann::json appServerResponseWithoutVersion{{"id", startRequestId},
+                                                         {"result", {{"thread", {{"id", "thread-from-real-envelope"}}}}}};
     connection.receive(endpoint,
                        {{"kind", "appserver"},
                         {"connectionId", "frontend-7"},
@@ -177,8 +169,8 @@ int main() {
                     threadStartResponse->getRaw() == appServerResponseWithoutVersion,
                 "typed responses unwrap the real app-server id/result envelope without requiring jsonrpc");
 
-    const nlohmann::json appServerNotificationWithoutVersion{
-        {"method", "thread/started"}, {"params", {{"thread", {{"id", "thread-from-real-notification"}}}}}};
+    const nlohmann::json appServerNotificationWithoutVersion{{"method", "thread/started"},
+                                                             {"params", {{"thread", {{"id", "thread-from-real-notification"}}}}}};
     const v2::ThreadStartedNotification notification(appServerNotificationWithoutVersion);
     test.expect(notification.thread().id() == std::optional<std::string>{"thread-from-real-notification"} &&
                     notification.getRaw() == appServerNotificationWithoutVersion,
@@ -194,17 +186,10 @@ int main() {
                         {"providerGeneration", 1},
                         {"reason", "test provider restart"},
                         {"seq", 5}});
-    test.expect(providerRestartResponse &&
-                    providerRestartResponse->jsonRpcErrorCode() ==
-                        std::optional<std::int64_t>{-32002},
+    test.expect(providerRestartResponse && providerRestartResponse->jsonRpcErrorCode() == std::optional<std::int64_t>{-32002},
                 "provider loss retires pending callbacks exactly once");
-    connection.receive(endpoint,
-                       {{"kind", "bridge.provider"},
-                        {"state", "ready"},
-                        {"providerGeneration", 2},
-                        {"seq", 6}});
-    test.expect(sdk.providerReady() && sdk.providerGeneration() == 2,
-                "a new provider generation becomes independently ready");
+    connection.receive(endpoint, {{"kind", "bridge.provider"}, {"state", "ready"}, {"providerGeneration", 2}, {"seq", 6}});
+    test.expect(sdk.providerReady() && sdk.providerGeneration() == 2, "a new provider generation becomes independently ready");
 
     std::optional<v2::ThreadListResponse> disconnectedResponse;
     std::size_t throwingDisconnectCallbacks = 0;
@@ -214,16 +199,14 @@ int main() {
     });
     sdk.threadList(params, [&](v2::ThreadListResponse&) {
         ++throwingDisconnectCallbacks;
-        throw nlohmann::json::type_error::create(
-            302, "disconnect callback failure", nullptr);
+        throw nlohmann::json::type_error::create(302, "disconnect callback failure", nullptr);
     });
     connection.detach(endpoint, "test transport loss");
     test.expect(disconnected == 1 && !connection.online() && !connection.attached(),
                 "transport detach publishes one disconnected transition");
     test.expect(disconnectedResponse && disconnectedResponse->jsonRpcErrorCode() == std::optional<std::int64_t>{-32020},
                 "transport loss deterministically retires a pending typed callback");
-    test.expect(throwingDisconnectCallbacks == 1,
-                "a throwing disconnect callback is contained and invoked exactly once");
+    test.expect(throwingDisconnectCallbacks == 1, "a throwing disconnect callback is contained and invoked exactly once");
     connection.detach(endpoint, "duplicate detach");
     test.expect(disconnected == 1, "duplicate detach does not repeat the disconnect callback");
     test.expect(failures == 0 && endpoint.closeCount == 0, "normal detach is not misclassified as failure or local close");

@@ -9,11 +9,15 @@
 #include "utils/SubCommand.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <ranges>
 #include <string>
+#include <system_error>
+#include <vector>
 
 namespace apps::codex_controller {
 
@@ -93,7 +97,7 @@ namespace apps::codex_controller {
                 error = "exceeds the bridge frame limit";
             } else {
                 std::ifstream file(path, std::ios::binary);
-                text.resize(size);
+                text.resize(static_cast<std::string::size_type>(size));
                 if (!file.read(text.data(), static_cast<std::streamsize>(size)) || file.peek() != EOF || file.bad()) {
                     error = "could not read a stable file";
                 } else if (text.find_first_not_of(" \t\r\n\f\v") == std::string::npos || text.find('\0') != std::string::npos) {

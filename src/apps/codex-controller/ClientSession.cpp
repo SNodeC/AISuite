@@ -4,13 +4,15 @@
 
 #include "apps/codex-controller/ClientSession.h"
 
+#include "ai/agent/Observation.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
+#include "ai/openai/codex/frontend/MqttSource.h"
+#include "ai/openai/codex/frontend/Observations.h"
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 #include "apps/codex-controller/Configuration.h"
 #include "apps/codex-controller/Presenter.h"
 
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
@@ -223,7 +225,7 @@ namespace apps::codex_controller {
                 } else if constexpr (std::is_same_v<T, SnapshotCommand>) {
                     presenter_.localMessage("snapshot is a transient fresh thread/list query");
                     sdk_.threadList(codex::generated::v2::ThreadListParams(nlohmann::json::object()), [this](auto& response) {
-                        reportError(response);
+                        this->reportError(response);
                     });
                 } else if constexpr (std::is_same_v<T, ReplayCommand>) {
                     static_cast<void>(value.sequence);
@@ -238,21 +240,21 @@ namespace apps::codex_controller {
                     }
                 } else if constexpr (std::is_same_v<T, ThreadListCommand>) {
                     sdk_.threadList(value.parameters, [this](auto& response) {
-                        reportError(response);
+                        this->reportError(response);
                     });
                 } else if constexpr (std::is_same_v<T, SkillsCommand>) {
                     skills(std::move(value.cwd), {});
                 } else if constexpr (std::is_same_v<T, ThreadResumeCommand>) {
                     sdk_.threadResume(value.parameters, [this](auto& response) {
-                        reportError(response);
+                        this->reportError(response);
                     });
                 } else if constexpr (std::is_same_v<T, ThreadReadCommand>) {
                     sdk_.threadRead(value.parameters, [this](auto& response) {
-                        reportError(response);
+                        this->reportError(response);
                     });
                 } else if constexpr (std::is_same_v<T, TurnInterruptCommand>) {
                     sdk_.turnInterrupt(value.parameters, [this](auto& response) {
-                        reportError(response);
+                        this->reportError(response);
                     });
                 } else if constexpr (std::is_same_v<T, RawCommand>) {
                     if (!sdk_.sendRawJson(value.message)) {
@@ -296,7 +298,7 @@ namespace apps::codex_controller {
                 auto cwd = command.options.value("cwd", "");
                 skills(std::move(cwd), std::move(command));
             } else {
-                codex::generated::v2::ThreadReadParams params({{"threadId", command.threadId}});
+                codex::generated::v2::ThreadReadParams params(nlohmann::json{{"threadId", command.threadId}});
                 sdk_.threadRead(params, [this, grant = grant_, command = std::move(command)](auto& reply) mutable {
                     if (!reply) {
                         reportError(reply);

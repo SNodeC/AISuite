@@ -32,7 +32,7 @@ namespace ai::openai::codex::frontend::client {
     }
 
     StreamSocketContext::~StreamSocketContext() {
-        detach("bridge stream context destroyed");
+        detachFromClient("bridge stream context destroyed");
     }
 
     bool StreamSocketContext::send(const nlohmann::json& message) {
@@ -72,7 +72,7 @@ namespace ai::openai::codex::frontend::client {
 
     void StreamSocketContext::onDisconnected() {
         disconnecting_ = true;
-        detach("bridge stream disconnected");
+        detachFromClient("bridge stream disconnected");
     }
 
     std::size_t StreamSocketContext::onReceivedFromPeer() {
@@ -101,13 +101,12 @@ namespace ai::openai::codex::frontend::client {
         return true;
     }
 
-    void StreamSocketContext::detach(std::string reason) noexcept {
-        if (!attached_) {
-            return;
+    void StreamSocketContext::detachFromClient(std::string reason) noexcept {
+        if (attached_) {
+            attached_ = false;
+            framer_.reset();
+            connection_.detach(*this, std::move(reason));
         }
-        attached_ = false;
-        framer_.reset();
-        connection_.detach(*this, std::move(reason));
     }
 
 } // namespace ai::openai::codex::frontend::client

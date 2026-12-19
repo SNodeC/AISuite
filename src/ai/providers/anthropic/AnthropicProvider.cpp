@@ -5,11 +5,9 @@
 #include "ai/http/StreamingClient.h"
 
 #include <algorithm>
-#include <cmath>
 #include <exception>
 #include <functional>
 #include <memory>
-#include <nlohmann/detail/json_ref.hpp>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -80,17 +78,16 @@ namespace ai::providers::anthropic {
             std::string wire = value;
             if (!validName(wire)) {
                 std::uint64_t hash = 14695981039346656037ULL;
-                for (unsigned char c : value) {
-                    hash ^= c;
+                for (char c : value) {
+                    hash ^= static_cast<unsigned char>(c);
                     hash *= 1099511628211ULL;
                 }
                 wire = "aisuite_";
-                for (unsigned char c : value) {
-                    if (wire.size() == 96)
+                for (char c : value) {
+                    if (wire.size() == 96) {
                         break;
-                    wire += ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
-                                ? static_cast<char>(c)
-                                : '_';
+                    }
+                    wire += ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') ? c : '_';
                 }
                 wire += '_';
                 constexpr char hex[] = "0123456789abcdef";

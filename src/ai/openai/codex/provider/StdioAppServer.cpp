@@ -17,7 +17,6 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
-#include <initializer_list>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <spawn.h>
@@ -111,9 +110,7 @@ namespace ai::openai::codex::provider {
 
         posix_spawnattr_t attributes{};
         const int attributeResult = posix_spawnattr_init(&attributes);
-        if (setupError == 0 && attributeResult != 0) {
-            setupError = attributeResult;
-        }
+        addAction(attributeResult);
         if (attributeResult == 0) {
             addAction(posix_spawnattr_setpgroup(&attributes, 0));
             addAction(posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP));
@@ -129,12 +126,8 @@ namespace ai::openai::codex::provider {
 
         pid_t spawnedPid = -1;
         if (setupError == 0) {
-            setupError = posix_spawnp(&spawnedPid,
-                                      options_.executable.c_str(),
-                                      &actions,
-                                      attributeResult == 0 ? &attributes : nullptr,
-                                      argumentPointers.data(),
-                                      environmentPointers.data());
+            setupError = posix_spawnp(
+                &spawnedPid, options_.executable.c_str(), &actions, &attributes, argumentPointers.data(), environmentPointers.data());
         }
         if (attributeResult == 0) {
             static_cast<void>(posix_spawnattr_destroy(&attributes));

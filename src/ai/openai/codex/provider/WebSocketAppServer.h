@@ -9,11 +9,9 @@
 #include "core/socket/stream/SocketContextFactory.h"
 #include "net/config/ConfigInstance.h"
 #include "web/http/client/Client.h"
-#include "web/http/client/Request.h"
 
 #include <cstddef>
 #include <functional>
-#include <memory>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 

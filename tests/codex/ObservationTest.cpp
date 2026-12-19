@@ -1,11 +1,23 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later OR MIT */
+#include "ai/agent/Observation.h"
+
 #include "TestHarness.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
 #include "ai/openai/codex/frontend/MqttSource.h"
+#include "ai/openai/codex/frontend/Observations.h"
+#include "ai/openai/codex/protocol/Envelope.h"
+#include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 #include "core/SNodeC.h"
 
 #include <algorithm>
 #include <chrono>
+#include <core/timer/Timer.h>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -566,7 +578,7 @@ int main(int argc, char** argv) {
         const auto& status = reception.status();
         const auto first = requests.size();
         const auto calls = [&](const std::string& method) {
-            return std::count_if(requests.begin() + first, requests.end(), [&](const Json& request) {
+            return std::count_if(requests.begin() + static_cast<std::ptrdiff_t>(first), requests.end(), [&](const Json& request) {
                 return request.at("method") == method;
             });
         };

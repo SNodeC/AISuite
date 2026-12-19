@@ -5,10 +5,7 @@
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
 #include <functional>
-#include <map>
-#include <nlohmann/detail/json_ref.hpp>
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <utility>
 namespace ai::openai::codex::frontend {

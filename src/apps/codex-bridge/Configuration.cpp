@@ -4,10 +4,10 @@
 
 #include "apps/codex-bridge/Configuration.h"
 
+#include "ai/openai/codex/bridge/CodexBridge.h"
 #include "utils/SubCommand.h"
 
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <utility>
 #include <vector>
