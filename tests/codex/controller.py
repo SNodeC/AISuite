@@ -76,7 +76,14 @@ class Controller(unittest.TestCase):
         self.child.communicate(timeout=4)
 
     def provider(self):
-        self.send(kind="bridge.provider", state="ready", providerGeneration=1)
+        ready = {"kind": "bridge.provider", "state": "ready", "providerGeneration": 1}
+        self.send(**ready)
+        return ready
+
+    def launch_ready(self, *extra):
+        self.launch(None, *extra)
+        ready = self.provider()
+        self.assertEqual(json.loads(self.child.stdout.readline()), ready)
 
     def resolve(self):
         params = self.read("thread/read")
@@ -90,16 +97,15 @@ class Controller(unittest.TestCase):
         self.reply(data=[])
 
     def test_start_creates_only_the_thread(self):
-        self.launch()
-        self.provider()
+        self.launch_ready()
         self.command("start --cwd /provider/project --model example")
         self.assertEqual(self.read("thread/start"), {"cwd": "/provider/project", "model": "example"})
         self.reply(thread={"id": "one"})
+        self.sync_peer()
         self.barrier()
 
     def test_prompted_new_preserves_options_and_literal_prompt(self):
-        self.launch()
-        self.provider()
+        self.launch_ready()
         self.command("new --cwd /provider/project -- --skill literal -- keep this")
         self.assertEqual(self.read("thread/start"), {"cwd": "/provider/project"})
         self.reply(thread={"id": "two"})
@@ -109,8 +115,7 @@ class Controller(unittest.TestCase):
         self.barrier()
 
     def test_turn_preserves_dashes(self):
-        self.launch()
-        self.provider()
+        self.launch_ready()
         self.command("turn three --example -- keep  both spaces")
         self.assertEqual(self.read("turn/start"), {
             "threadId": "three", "input": [{"type": "text", "text": "--example -- keep  both spaces"}]})
@@ -131,15 +136,17 @@ class Controller(unittest.TestCase):
         self.command("acquire")
         self.assertEqual(json.loads(self.stream.readline()), {"kind": "bridge.controller", "action": "claim"})
         self.send(kind="bridge.controller", controllerConnectionId="me")
+        messages = self.sync_peer()
         self.command('raw {"jsonrpc":"2.0","id":91,"method":"account/read","params":{}}')
         self.assertEqual(self.read("account/read"), {})
         self.reply(account=None)
+        messages.extend(self.sync_peer())
         self.command("release")
         self.assertEqual(json.loads(self.stream.readline()), {"kind": "bridge.controller", "action": "release"})
         self.command("quit")
         output, _ = self.child.communicate(timeout=4)
         self.assertEqual(self.child.returncode, 0)
-        messages = [json.loads(line) for line in output.splitlines()]
+        messages.extend(json.loads(line) for line in output.splitlines())
         self.assertTrue(any(m.get("payload", {}).get("id") == 91 for m in messages))
         self.assertFalse(any(m["kind"] in ("client.observations", "client.error") for m in messages))
 
@@ -150,8 +157,7 @@ class Controller(unittest.TestCase):
 
     def test_instructions_at_creation_only(self):
         path = self.procedure()
-        self.launch(None, "--instructions-file", str(path))
-        self.provider()
+        self.launch_ready("--instructions-file", str(path))
         for i, method in enumerate(["start --model fixture", "new --cwd /same -- ask"]):
             text = path.read_text()
             self.command(method)
@@ -173,8 +179,7 @@ class Controller(unittest.TestCase):
 
     def test_reject_invalid_procedures_before_start(self):
         path = self.root / "read.md"
-        self.launch(None, "--instructions-file", str(path))
-        self.provider()
+        self.launch_ready("--instructions-file", str(path))
         for text in (None, b"", b"  \n", b"private\x00content", b"private\xff"):
             if text is not None:
                 path.write_bytes(text)
@@ -277,34 +282,31 @@ class Controller(unittest.TestCase):
         self.assertTrue(any(r["uncertain"] == 1 and "unresolved" in r["reason"] and not r["specialized"] for r in reports))
 
     def test_new_with_skill_refuses_changed_workspace(self):
-        self.launch()
-        self.provider()
+        self.launch_ready()
         self.command("new --skill sample -- ask")
         self.assertEqual(self.read("skills/list"), {})
         self.reply(data=[{"cwd": "/resolved", "skills": [{"name": "sample", "enabled": True, "path": "/s"}], "errors": []}])
         self.assertEqual(self.read("thread/start"), {})
         self.reply(thread={"id": "new-project", "cwd": "/different"})
+        self.expect_error("prompt withheld")
         self.barrier()
         self.command("quit")
-        output, _ = self.child.communicate(timeout=4)
-        self.assertIn("prompt withheld", output)
+        self.child.communicate(timeout=4)
 
     def test_grant_revocation_during_prompted_creation(self):
-        self.launch(None, "--instructions-file", str(self.procedure()))
-        self.provider()
+        self.launch_ready("--instructions-file", str(self.procedure()))
         self.command("new ask")
         self.assertIn("developerInstructions", self.read("thread/start"))
         self.send(kind="bridge.controller", controllerConnectionId="other")
         self.send(kind="bridge.controller", controllerConnectionId="me")
         self.reply(thread={"id": "late"})
+        self.expect_error("operation cancelled")
         self.barrier()
         self.command("quit")
-        output, _ = self.child.communicate(timeout=4)
-        self.assertIn("operation cancelled", output)
+        self.child.communicate(timeout=4)
 
     def test_native_skill_inputs(self):
-        self.launch()
-        self.provider()
+        self.launch_ready()
         skill = {"name": "review-probe", "enabled": True, "path": "/provider/review probe/SKILL.md"}
         for method in ["skills --cwd /actual", "turn alpha --skill review-probe -- why?",
                        "new --skill review-probe --cwd /actual -- why?"]:
@@ -328,22 +330,21 @@ class Controller(unittest.TestCase):
         self.assertEqual(self.read("turn/start")["input"], [{"type": "text", "text": "--skill literal -- text"}])
 
     def test_unresolvable_skills_and_grant_loss(self):
-        self.launch()
-        self.provider()
+        self.launch_ready()
         skill = {"name": "x", "enabled": True, "path": "/skills/x/SKILL.md"}
-        for skills, errors in [([], []), ([dict(skill, enabled=False)], []), ([skill, skill], []),
-                               ([skill], [{"message": "failure"}]), ([skill], [])]:
+        for skills, errors, expected in [([], [], "skill not found"), ([dict(skill, enabled=False)], [], "skill disabled"),
+                                         ([skill, skill], [], "ambiguous skill"), ([skill], [{"message": "failure"}], "discovery failed"),
+                                         ([skill], [], "cancelled")]:
             self.command("new --skill x -- ask")
             self.assertEqual(self.read("skills/list"), {})
             if skills == [skill] and not errors:
                 self.send(kind="bridge.controller", controllerConnectionId="other")
                 self.send(kind="bridge.controller", controllerConnectionId="me")
             self.reply(data=[{"cwd": "/provider", "skills": skills, "errors": errors}])
+            self.expect_error(expected)
             self.barrier()
         self.command("quit")
-        output, _ = self.child.communicate(timeout=4)
-        for error in ["skill not found", "skill disabled", "ambiguous skill", "discovery failed", "cancelled"]:
-            self.assertIn(error, output)
+        self.child.communicate(timeout=4)
 
     def test_saved_controller_names(self):
         path = self.procedure()
@@ -528,9 +529,16 @@ class Controller(unittest.TestCase):
     def sync_peer(self):
         # Wait until the controller has processed earlier frames before issuing a stdin barrier.
         self.send(kind="bridge.diagnostic", code="marker")
-        frame = {}
+        frames = []
+        frame = json.loads(self.child.stdout.readline())
         while frame.get("code") != "marker":
+            frames.append(frame)
             frame = json.loads(self.child.stdout.readline())
+        return frames
+
+    def expect_error(self, message):
+        errors = [frame["message"] for frame in self.sync_peer() if frame["kind"] == "client.error"]
+        self.assertIn(message, "\n".join(errors))
 
     def interrupt_existing(self, command):
         self.launch("alpha", "--event-policy", "turn")
@@ -817,6 +825,7 @@ class Controller(unittest.TestCase):
         for thread in ("other", "alpha", "alpha"):
             self.send(kind="appserver", payload={"method": "turn/completed",
                                                 "params": {"threadId": thread, "turn": {"id": "event", "status": "failed"}}})
+        self.sync_peer()
         self.command("threads")
         self.read("thread/list")
         self.command("events status")
@@ -865,6 +874,7 @@ class Controller(unittest.TestCase):
         self.read("thread/list")
         self.send(kind="appserver", payload={"id": creating, "result": {"thread": {"id": "alpha"}}})
         if not resume_early:
+            self.sync_peer()
             self.command("threads")
             self.read("thread/list")
             self.command("events resume")
