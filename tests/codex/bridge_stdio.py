@@ -227,6 +227,8 @@ class BridgeStdio(unittest.TestCase):
         self.ready(self.child.stdout)
         os.kill(self.pid, signal.SIGKILL)
         self.stopped(1)
+        self.assertNotIn(b"app-server startup failed", self.diagnostics())
+        self.assertNotIn(b"app-server initialize failed", self.diagnostics())
 
     def test_local_descriptors(self):
         for ownership in ("take", "borrow"):
@@ -318,6 +320,15 @@ class BridgeStdio(unittest.TestCase):
         self.launch(self.base + self.options)
         self.assertEqual(self.child.wait(timeout=5), 1)
         self.assertIn(b"app-server startup failed", self.diagnostics())
+
+    def test_provider_exits_before_initialization(self):
+        self.provider.unlink()
+        self.provider.symlink_to("/bin/false")
+        self.launch(self.base + self.options)
+        self.assertEqual(self.child.wait(timeout=5), 1)
+        self.assertIn(b"app-server initialize failed", self.diagnostics())
+        self.assertIn(b"process exited status=1", self.diagnostics())
+        self.assertNotIn("ready", [json.loads(line).get("state") for line in self.child.stdout])
 
 
 if __name__ == "__main__":

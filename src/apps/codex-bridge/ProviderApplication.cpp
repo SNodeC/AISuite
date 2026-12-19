@@ -391,16 +391,18 @@ namespace apps::codex_bridge {
             {"capabilities", {{"experimentalApi", true}, {"requestAttestation", false}}},
         });
         bridge_.initialize(parameters, [this, generation = bridge_.providerGeneration()](Initialize::Response& response) {
-            if (generation != bridge_.providerGeneration() || !runtime_->connected()) {
-                // Transport loss retires this handshake. The owning lifecycle handles reconnect or shutdown.
-            } else if (!response) {
+            const bool currentGeneration = generation == bridge_.providerGeneration();
+            if (currentGeneration && !response) {
                 std::cerr << "codex-bridge: app-server initialize failed: " << response.jsonRpcErrorMessage().value_or("unknown error")
                           << '\n';
+            }
+            const bool connected = currentGeneration && runtime_->connected();
+            if (connected && (!response || !bridge_.initialized())) {
+                if (response) {
+                    std::cerr << "codex-bridge: app-server initialized notification was rejected\n";
+                }
                 runtime_->fail();
-            } else if (!bridge_.initialized()) {
-                std::cerr << "codex-bridge: app-server initialized notification was rejected\n";
-                runtime_->fail();
-            } else {
+            } else if (connected) {
                 bridge_.setAppServerReady();
             }
         });

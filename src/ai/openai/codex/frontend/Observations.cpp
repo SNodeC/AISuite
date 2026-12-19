@@ -212,7 +212,7 @@ namespace ai::openai::codex::frontend {
                                : code == -32020 || code == -32021 ? "local transport refused request"
                                                                   : std::string(Operation::method) + " refused");
                     } else if constexpr (submission) {
-                        rearm();
+                        (this->*callback)();
                     } else {
                         try {
                             if constexpr (std::is_same_v<Operation, McpServerToolCall>) {
@@ -478,9 +478,11 @@ namespace ai::openai::codex::frontend {
             Json output{{"namespace", source_->server}, {"name", source_->operation}, {"output", observation.content}};
             if (b.policy == "context") {
                 output["type"] = "function_call_output";
-                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}}, nullptr);
+                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}},
+                                           &Observations::rearm);
             } else {
-                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}}, nullptr);
+                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}},
+                                   &Observations::rearm);
             }
         }
     }
