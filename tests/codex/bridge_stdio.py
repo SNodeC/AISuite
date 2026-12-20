@@ -328,7 +328,17 @@ class BridgeStdio(unittest.TestCase):
         self.provider.unlink()
         self.launch(self.base + self.options)
         self.assertEqual(self.child.wait(timeout=5), 1)
-        self.assertIn(b"app-server startup failed", self.diagnostics())
+
+        # A failed exec can surface either at spawn or as child exit 127.
+        diagnostics = self.diagnostics()
+        if b"app-server spawned" in diagnostics:
+            self.assertIn(b"app-server process exited status=127", diagnostics)
+            self.assertIn(b"app-server initialize failed: app-server process exited", diagnostics)
+        else:
+            self.assertIn(b"unable to spawn app-server", diagnostics)
+            self.assertIn(b"app-server startup failed", diagnostics)
+
+        self.assertNotIn("ready", [json.loads(line).get("state") for line in self.child.stdout])
 
     def test_provider_exits_before_initialization(self):
         self.provider.unlink()
