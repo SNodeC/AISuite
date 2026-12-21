@@ -1,4 +1,5 @@
 """Exercise the real bridge with independent frontend and provider streams."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -293,9 +294,12 @@ class BridgeStdio(unittest.TestCase):
         path = str(self.runtime / "codex-bridge.sock")
         with socket.socket(socket.AF_UNIX) as first, socket.socket(socket.AF_UNIX) as second:
             deadline = time.monotonic() + 4
-            while not Path(path).exists() and time.monotonic() < deadline and self.child.poll() is None:
+            error = first.connect_ex(path)
+            while error in (errno.ENOENT, errno.ECONNREFUSED) and time.monotonic() < deadline and self.child.poll() is None:
                 time.sleep(0.01)
-            first.connect(path)
+                error = first.connect_ex(path)
+            self.assertEqual(error, 0, self.diagnostics())
+
             with first.makefile("rwb", buffering=0) as controller:
                 self.stream = controller
                 self.read(kind="bridge.connection", role="controller")
