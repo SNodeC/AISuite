@@ -20,8 +20,6 @@ namespace ai::openai::codex::frontend {
 
     private:
         CodexBridge sdk_{{}};
-        agent::ObservationBinding binding_;
-        std::string instructions_;
         bool claiming_ = false;
         int descriptor_ = 0;
     };

@@ -149,7 +149,8 @@ namespace ai::openai::codex::frontend {
         bool providerReady() const noexcept;
 
     private:
-        using PendingHandler = std::function<void(nlohmann::json)>;
+        enum class Disposition { NotSubmitted, Confirmed, Refused, Uncertain };
+        using PendingHandler = std::function<void(nlohmann::json, Disposition)>;
         using EventDispatcher = std::function<void(nlohmann::json)>;
 
         using Handlers = std::unordered_map<std::string, std::shared_ptr<EventDispatcher>>;
@@ -175,9 +176,10 @@ namespace ai::openai::codex::frontend {
             std::string conversation;
             std::string interrupt; // Target until acknowledgement or matching terminal notification
             std::shared_ptr<Observations::Terminals> terminals;
+            std::uint64_t binding = 0;
             bool handedOff = false;
             bool retired = false; // Thread closed or archived while the caller still awaits a response
-            void complete(const nlohmann::json& message) const noexcept;
+            void complete(const nlohmann::json& message, Disposition disposition) const noexcept;
         };
 
         template <typename Operation>
@@ -185,7 +187,7 @@ namespace ai::openai::codex::frontend {
             return requestTyped(
                 Operation::method,
                 std::move(params),
-                [handler = std::move(handler)](nlohmann::json message) {
+                [handler = std::move(handler)](nlohmann::json message, Disposition) {
                     if (handler) {
                         typename Operation::Response response(std::move(message));
                         handler(response);
@@ -214,6 +216,7 @@ namespace ai::openai::codex::frontend {
         std::optional<std::string> controllerConnectionId_;
         std::optional<protocol::Role> role_;
         std::uint64_t providerGeneration_ = 0;
+        std::uint64_t providerFirstSequence_ = 0;
         bool providerReady_ = false;
         std::uint64_t nextRequestNumber_ = 1;
     };

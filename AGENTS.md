@@ -4,6 +4,8 @@
 
 Canonical source: `/home/voc/projects/snodec/AISuite`. Persistent agent builds use `/home/voc/projects/snodec/build/codex/AISuite/<configuration>`; manual builds use `/home/voc/projects/snodec/build/qtcreator/AISuite/<configuration>`. Temporary builds use `/tmp/codex/build/AISuite/<task>`. Additional checkouts require owner approval. Never install verification packages on the host.
 
+The corrective qualification uses `/home/voc/projects/snodec/build/codex/AISuite/correct-{native,asan,nows}` with private `sdk` prefixes and a native `consumer`. The no-WebSocket baseline is `before-nows`. The read-only UI build uses `/home/voc/projects/snodec/build/codex/CodexUI/correct-native`.
+
 The push SDK build uses `/home/voc/projects/snodec/build/codex/AISuite/agent-v4` with the private `sdk` installation and `consumer` build.
 
 The GCC Release build for the local stdio deployment uses `/home/voc/projects/snodec/build/codex/AISuite/local-stdio-release/` with the matching SNode.C stage at `/home/voc/projects/snodec/build/codex/snode.c/local-stdio-release/root/usr/local/`.

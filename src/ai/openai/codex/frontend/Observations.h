@@ -44,14 +44,14 @@ namespace ai::openai::codex::frontend {
             agent::SourceLabel label;
         };
 
-        bool created(const std::string& id);
-        void invalidate(std::string reason, bool disabled = false);
-        void refuse(std::string reason);
+        void invalidate(std::string failure = {}, bool disabled = false);
         void changed();
         void drain();
         bool busy() const;
         void dispatch();
         void ready();
+        void notify();
+        bool workspace(const nlohmann::json& thread);
         void authority();
         void disconnected();
         void lifecycle(const nlohmann::json& message);
@@ -61,7 +61,12 @@ namespace ai::openai::codex::frontend {
             std::size_t capacity = 0;
             bool overflow = false;
         };
-        void submitted(const std::string& conversation, const nlohmann::json& message, const Terminals* early, bool event, bool retired);
+        void submitted(const std::string& conversation,
+                       const nlohmann::json& message,
+                       const Terminals* early,
+                       bool event,
+                       bool retired,
+                       bool staleOrLost);
         void finished(const std::string& status);
         template <typename Operation, typename Callback>
         void request(nlohmann::json params, Callback callback);
@@ -77,7 +82,6 @@ namespace ai::openai::codex::frontend {
         std::shared_ptr<agent::ObservationReceiver> receiver_;
         std::shared_ptr<int> lifetime_ = std::make_shared<int>();
         bool scheduled_ = false;
-        bool recoverable_ = true;
         std::uint64_t generation_ = 0;
         enum class Pending { None, Request, Creation, Submission };
         Pending pending_ = Pending::None;

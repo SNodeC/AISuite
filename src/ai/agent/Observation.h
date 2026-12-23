@@ -55,7 +55,15 @@ namespace ai::agent {
         std::string state = "disabled";
         std::string reason;
         std::uint64_t generation = 0;
+        std::uint64_t uncertainOperations = 0;
         bool creationUnresolved = false;
+        bool ownerSuspended = false;
+        std::string failure;
+
+        bool recoverable() const {
+            return state == "suspended" && !ownerSuspended && !creationUnresolved && failure.empty();
+        }
+
         std::uint64_t offered = 0, rejected = 0, displaced = 0, expired = 0, discarded = 0;
         std::uint64_t displayed = 0, inserted = 0, started = 0, refused = 0, uncertain = 0;
         std::uint64_t queued = 0, inFlight = 0;

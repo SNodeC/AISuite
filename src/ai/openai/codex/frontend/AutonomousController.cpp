@@ -2,6 +2,7 @@
 #include "ai/openai/codex/frontend/AutonomousController.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ai::openai::codex::frontend {
@@ -16,14 +17,15 @@ namespace ai::openai::codex::frontend {
                 claiming_ = false;
             }
 
-            if (sdk_.providerReady() && sdk_.isController() && !status.active() && !binding_.conversation.empty() &&
-                observations.recoverable_ && !status.creationUnresolved && (kind == "bridge.provider" || kind == "bridge.controller")) {
-                if (!status.binding.conversation.empty() && status.binding.conversation != "new") {
-                    binding_.conversation = status.binding.conversation;
-                    instructions_.clear();
+            if (sdk_.providerReady() && sdk_.isController() && status.recoverable() &&
+                (kind == "bridge.provider" || kind == "bridge.controller")) {
+                if (observations.pending_ == Observations::Pending::None) {
+                    observations.enable(status.binding, observations.labels_, observations.instructions_);
+                } else {
+                    // The same provider may still settle a request after controller handover.
+                    observations.status_.state = "draining";
                 }
-                observations.enable(binding_, observations.labels_, instructions_);
-            } else if (kind == "bridge.controller" && !claiming_ && !sdk_.controllerConnectionId() && !binding_.conversation.empty()) {
+            } else if (kind == "bridge.controller" && !claiming_ && !sdk_.controllerConnectionId() && status.recoverable()) {
                 claiming_ = true;
                 if (!sdk_.claimController()) {
                     claiming_ = false;
@@ -37,11 +39,20 @@ namespace ai::openai::codex::frontend {
     }
 
     void AutonomousController::configure(agent::ObservationBinding binding, std::string instructions, int readyDescriptor) {
-        binding_ = std::move(binding);
-        instructions_ = std::move(instructions);
-        descriptor_ = readyDescriptor;
-        if (descriptor_ && (descriptor_ < 3 || ::fcntl(descriptor_, F_SETFL, ::fcntl(descriptor_, F_GETFL) | O_NONBLOCK) < 0)) {
-            throw std::invalid_argument("invalid ready descriptor");
+        auto& observations = sdk_.observations();
+        observations.status_.binding = std::move(binding);
+        observations.instructions_ = std::move(instructions);
+        observations.status_.state = "suspended";
+        observations.changed();
+        if (readyDescriptor) {
+            struct stat info{};
+            const int flags = ::fcntl(readyDescriptor, F_GETFL);
+            if (readyDescriptor < 3 || flags < 0 || (flags & O_ACCMODE) == O_RDONLY || ::fstat(readyDescriptor, &info) ||
+                !(S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode)) || ::fcntl(readyDescriptor, F_SETFD, FD_CLOEXEC) ||
+                ::fcntl(readyDescriptor, F_SETFL, flags | O_NONBLOCK)) {
+                throw std::invalid_argument("invalid ready descriptor");
+            }
+            descriptor_ = readyDescriptor;
         }
     }
 
@@ -54,7 +65,13 @@ namespace ai::openai::codex::frontend {
     }
 
     bool AutonomousController::notifyReady() {
-        return ready() && (!descriptor_ || ::write(std::exchange(descriptor_, 0), "ready\n", 6) == 6);
+        bool notified = ready();
+        if (notified && descriptor_) {
+            notified = ::write(descriptor_, "ready\n", 6) == 6;
+            ::close(std::exchange(descriptor_, 0));
+        }
+
+        return notified;
     }
 
     std::uint64_t AutonomousController::failedRefusals() const {
@@ -62,8 +79,10 @@ namespace ai::openai::codex::frontend {
     }
 
     void AutonomousController::stop() {
-        if (!binding_.conversation.empty()) {
-            binding_.conversation.clear();
+        if (descriptor_) {
+            ::close(std::exchange(descriptor_, 0));
+        }
+        if (sdk_.observations().status().state != "disabled") {
             sdk_.observations().disable();
             if (sdk_.isController()) {
                 try {
