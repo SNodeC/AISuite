@@ -338,6 +338,80 @@ int main(int argc, char** argv) {
 
     tick();
 
+    for (const std::string method : {"thread/read", "turn/start", "thread/inject_items", "thread/start"}) {
+        for (const bool responseFirst : {true, false}) {
+            codex::frontend::AutonomousController controller;
+            auto& frontend = controller.bridge();
+            auto& observations = frontend.observations();
+            const auto& status = observations.status();
+            frontend.setSender(send);
+            const bool creating = method == "thread/start";
+            const bool submittingObservation = method == "turn/start" || method == "thread/inject_items";
+            controller.configure({.conversation = creating ? "new" : "alpha",
+                                  .policy = method == "turn/start" ? "turn" : "context",
+                                  .workspace = "/workspace"},
+                                 "");
+            observations.addSource(1, {"plant", "lamp"});
+            authorize(frontend);
+
+            const auto idle = [&] {
+                const Json result{{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}};
+                frontend.receive({{"kind", "appserver"}, {"payload", {{"id", requests.back()["id"]}, {"result", result}}}});
+            };
+            if (submittingObservation) {
+                idle();
+                observations.submit({1, 1, 42, ObservationClock::now(), "{}"});
+                tick();
+                idle();
+            }
+            const auto scenario = method + (responseFirst ? " error before disconnect" : " disconnect before error");
+            test.expect(requests.back()["method"] == method, scenario + " in flight");
+            const auto sent = requests.size();
+            const Json error{{"kind", "appserver"}, {"payload", protocol::jsonRpcError(requests.back()["id"], -32002, "lost")}};
+            if (responseFirst) {
+                frontend.receive(error);
+                tick();
+            }
+            frontend.receive(protocol::providerEvent("disconnected", 1, 3));
+            if (!responseFirst) {
+                frontend.receive(error);
+            }
+            frontend.receive(protocol::providerEvent("ready", 2, 4));
+            if (creating) {
+                test.expect(status.creationUnresolved && !controller.ready() && requests.size() == sent, scenario + " never recreates");
+            } else {
+                test.expect(requests.size() == sent + 1 && requests.back()["method"] == "thread/read" &&
+                                requests.back()["params"]["threadId"] == "alpha",
+                            scenario + " checks the original conversation");
+                idle();
+                tick();
+                test.expect(controller.ready() && requests.size() == sent + 1 && status.uncertain == submittingObservation &&
+                                balanced(status),
+                            scenario + " recovers without replay");
+            }
+        }
+    }
+    tick();
+
+    for (const bool disable : {false, true}) {
+        codex::frontend::AutonomousController controller;
+        auto& frontend = controller.bridge();
+        frontend.setSender(send);
+        controller.configure({.conversation = "alpha"}, "");
+        authorize(frontend);
+        const auto sent = requests.size();
+        frontend.transportDisconnected("lost");
+        if (disable) {
+            frontend.observations().disable();
+        } else {
+            frontend.observations().suspend();
+        }
+        authorize(frontend);
+        test.expect(requests.size() == sent && frontend.observations().status().state == (disable ? "disabled" : "suspended"),
+                    "an explicit stop during loss cancels automatic recovery");
+    }
+    tick();
+
     // Exercise the same accounting across read, handoff and completion boundaries.
     binding.conversation = "alpha";
     binding.policy = "turn";

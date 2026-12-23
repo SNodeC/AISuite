@@ -116,15 +116,13 @@ namespace ai::openai::codex::frontend {
 
     void Observations::authority() {
         if (status_.active() && !authorized()) {
-            invalidate(sdk_.isController() ? "provider unavailable" : "controller lost");
-            recoverable_ = true;
+            invalidate({});
         }
     }
 
     void Observations::invalidate(std::string reason, bool disabled) {
-        if (status_.active() || (disabled && status_.state != "disabled")) {
+        if (status_.active() || (status_.state == "suspended" && (disabled || recoverable_))) {
             ++status_.generation;
-            recoverable_ = false;
             timer_.cancel();
             status_.discarded += queue_.size() + slot_.has_value();
             queue_.clear();
@@ -140,7 +138,9 @@ namespace ai::openai::codex::frontend {
             threadActive_ = false;
             status_.state = disabled ? "disabled" : "suspended";
             const bool unresolved = status_.creationUnresolved && reason != "binding replaced";
-            status_.reason = unresolved ? (disabled ? "creation unresolved" : "creation unresolved, " + reason) : std::move(reason);
+            status_.reason = unresolved ? (reason.empty() ? "creation unresolved" : "creation unresolved, " + reason) : std::move(reason);
+            // A suspension without a failure or user request can recover when authority returns.
+            recoverable_ = !disabled && status_.reason.empty();
             changed();
         }
     }
@@ -255,9 +255,9 @@ namespace ai::openai::codex::frontend {
                                 begin();
                             }
                         } else if (!response) {
-                            refuse(lost             ? "transport failure, outcome uncertain"
-                                   : code == -32021 ? "local transport refused request"
-                                                    : std::string(Operation::method) + " refused");
+                            invalidate(lost             ? ""
+                                       : code == -32021 ? "local transport refused request"
+                                                        : std::string(Operation::method) + " refused");
                         } else if constexpr (!submission) {
                             try {
                                 callback(response.getPayload());
@@ -481,8 +481,7 @@ namespace ai::openai::codex::frontend {
         const bool unresolved = std::exchange(eventTurn_, std::nullopt).has_value();
         status_.unresolved += unresolved;
         if (status_.active()) {
-            invalidate(sdk_.connectionId() ? "provider disconnected" : "frontend disconnected");
-            recoverable_ = true;
+            invalidate({});
         } else if (unresolved) {
             changed();
         }
