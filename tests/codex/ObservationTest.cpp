@@ -266,6 +266,41 @@ namespace {
     }
 
     void creation(Harness& test) {
+        for (const std::string outcome : {"uncertain", "unknown"}) {
+            for (const std::string reconciliation : {"failed", "stale", "mismatched", "successful"}) {
+                Peer p;
+                const ObservationBinding create{.conversation = "new", .workspace = "/workspace"};
+                p.events.enable(create, p.labels);
+                p.events.enable(p.binding, p.labels);
+                if (outcome == "uncertain") {
+                    p.send(protocol::jsonRpcError(p.requests.front()["id"], -32002, "unavailable"));
+                } else {
+                    p.snapshot("idle", "");
+                }
+
+                const auto note = outcome + " creation after rebind, " + reconciliation + " reconciliation";
+                test.expect(p.status.creationUnresolved && p.requests.back()["method"] == "thread/read", note);
+                if (reconciliation == "stale") {
+                    p.events.enable(create, p.labels);
+                    p.snapshot();
+                } else if (reconciliation == "failed") {
+                    p.send(protocol::jsonRpcError(p.requests.back()["id"], -1, "denied"));
+                } else {
+                    p.snapshot("idle", reconciliation == "mismatched" ? "other" : "alpha");
+                }
+
+                const bool resolved = reconciliation == "successful";
+                test.expect(p.status.creationUnresolved != resolved, note + " settlement");
+                p.events.enable(create, p.labels);
+                test.expect(std::ranges::count_if(p.requests,
+                                                  [](const auto& request) {
+                                                      return request.at("method") == "thread/start";
+                                                  }) == 1 + resolved &&
+                                (resolved || p.status.failure == "reconcile the thread ID before re-enabling"),
+                            note + " retry");
+            }
+        }
+
         for (const std::string change : {"same", "workspace", "procedure", "suspend", "resume", "disable", "revoked"}) {
             Peer p;
             p.binding.conversation = "new";

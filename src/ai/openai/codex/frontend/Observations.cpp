@@ -255,9 +255,7 @@ namespace ai::openai::codex::frontend {
                             const auto id = confirmed ? response.thread().id().value_or("") : "";
                             const bool unknown = confirmed && (id.empty() || id == "new");
                             status_.uncertainOperations += unknown;
-                            // A changed procedure cannot adopt a late ID, or authorize another
-                            // creation while the first one is unaccounted for.
-                            if (status_.binding.conversation == "new" && (lost || unknown)) {
+                            if (lost || unknown) {
                                 status_.creationUnresolved = true;
                             } else if (pending == Pending::Creation && confirmed) {
                                 status_.binding.conversation = id;
