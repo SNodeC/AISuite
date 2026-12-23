@@ -60,27 +60,7 @@ check_path(
 )
 check_path(
     "XDG_RUNTIME_DIR=${TEST_DIRECTORY}/private"
-    "${TEST_DIRECTORY}/private/codex-bridge.sock"
-    codex-controller
-    --events
-    --json
-    --event-thread
-    new
-    --event-server
-    mqtt
-    --event-topic
-    test/in
-    --event-policy
-    context
-    --event-wait-ms
-    250
-    --event-interval-ms
-    100
-    --event-max-age-ms
-    1000
-    --event-max-bytes
-    256
-    --event-retained
+    "${TEST_DIRECTORY}/private/codex-bridge.sock" codex-controller --json
 )
 check_path("--unset=XDG_RUNTIME_DIR" "${fallback}")
 check_path("XDG_RUNTIME_DIR=relative-runtime" "${fallback}")
@@ -88,6 +68,6 @@ check_path("XDG_RUNTIME_DIR=${TEST_DIRECTORY}/missing" "${fallback}")
 check_path("XDG_RUNTIME_DIR=${TEST_DIRECTORY}/public" "${fallback}")
 check_path(
     "XDG_RUNTIME_DIR=${TEST_DIRECTORY}/private"
-    "${TEST_DIRECTORY}/explicit.sock" codex-controller-unix remote
-    --sun-path "${TEST_DIRECTORY}/explicit.sock"
+    "${TEST_DIRECTORY}/explicit.sock" codex-controller-unix remote --sun-path
+    "${TEST_DIRECTORY}/explicit.sock"
 )

@@ -15,9 +15,9 @@ Upgrade the command, scripts, native config and discovery consumers together. Th
 | Default config `$XDG_CONFIG_HOME/snode.c/codex-bridge-client.conf` | `$XDG_CONFIG_HOME/snode.c/codex-controller.conf` |
 | Default log `$XDG_STATE_HOME/snode.c/codex-bridge-client.log` | `$XDG_STATE_HOME/snode.c/codex-controller.log` |
 
-Keep all existing suffixes verbatim. Full builds provide `unix`, `ipv4`, `ipv6`, `tls-ipv4`, `tls-ipv6`, `rfcomm`, `rfcomm-tls`, `websocket-ipv4`, `websocket-ipv6`, `wss-ipv4` and `wss-ipv6`. The additional `stdio` instance is disabled by default. Exactly one frontend must be enabled. For example, change `codex-bridge-client-unix.remote.sun-path` to `codex-controller-unix.remote.sun-path` and keep its value. Leave `codex-bridge`, provider instance names, `bridge.connection`, `bridge.controller` and `client.observations` unchanged.
+Keep all existing suffixes verbatim. Full builds provide `unix`, `ipv4`, `ipv6`, `tls-ipv4`, `tls-ipv6`, `rfcomm`, `rfcomm-tls`, `websocket-ipv4`, `websocket-ipv6`, `wss-ipv4` and `wss-ipv6`. The additional `stdio` instance is disabled by default. Exactly one frontend must be enabled. For example, change `codex-bridge-client-unix.remote.sun-path` to `codex-controller-unix.remote.sun-path` and keep its value. Leave `codex-bridge`, provider instance names, `bridge.connection`, `bridge.controller` unchanged.
 
-The usual XDG defaults are `~/.config` and `~/.local/state`. Keep explicitly selected paths, including `client.conf` for `codex-mqtt-run` and any deployment-specific `controller.conf`. Update the contents of those files and any wrapper arguments. In Manager, review the saved listening profile’s readiness executable and configuration. If it explicitly names the retired tool, choose the new executable or a compatible custom wrapper. Save no credentials in the profile. A private CodexUI profile has no separate probe.
+The usual XDG defaults are `~/.config` and `~/.local/state`. Keep explicitly selected paths, including any deployment-specific `controller.conf`. Update the contents of those files and any wrapper arguments. In Manager, review the saved listening profile’s readiness executable and configuration. If it explicitly names the retired tool, choose the new executable or a compatible custom wrapper. Save no credentials in the profile. A private CodexUI profile has no separate probe.
 
 ```sh
 codex-controller --help=expanded
@@ -25,24 +25,18 @@ codex-controller --config-file ./controller.conf -S
 codex-controller --config-file ./controller.conf --write-config ./reviewed.conf
 ```
 
-Inspect the active values in both outputs. Use a fresh destination for the last command. Check workspace, thread, grants, endpoint, enabled instances, JSON and observation policy before launch. The `stdio` argument of `codex-mqtt-run PROFILE stdio` continues to refer only to MQTTMCP. That supervisor uses a listening bridge.
+Inspect the active values in both outputs. Use a fresh destination for the last command. Check the endpoint, enabled instances and JSON settings before launch.
 
 ## Prepare a controller profile
 
-These examples assume a configured Codex provider with an MQTTMCP registration named `mqtt`, a broker subscription grant for `test/in`, and an existing project directory on the provider. For unattended creation use a local absolute workspace separate from the profile, runtime and Codex home. Substitute your own paths. The selected Markdown file lives on the controller host. Its contents do not register an MCP server, authorize a topic, install a skill or change the workspace.
+AISuite 4 retires `--events`, all `--event-*` options, the `events` command and `codex-mqtt-run`. Remove them from wrappers and saved profiles. For automatic observations use the [frontend push API](agent-providers.md#external-observations) or enable the agent in MQTTMCP. The terminal remains an interactive client. It exits at EOF.
 
 ```ini
 codex-controller.json=true
-codex-controller.events=true
-codex-controller.event-server="mqtt"
-codex-controller.event-topic="test/in"
-codex-controller.event-workspace="/work/probes"
-codex-controller.event-thread="new"
-codex-controller.event-policy="context"
 codex-controller.instructions-file="/procedures/review-probe.md"
 ```
 
-Use a readable, nonempty UTF-8 regular file without NUL bytes. The controller reads the file at each fresh creation. A read or validation failure prevents that creation and initial consuming wait. The encoded protocol envelope must fit `--bridge-maximum-frame-bytes`. Config inspection and command previews contain the path. The file contents travel in `thread/start.developerInstructions` through the bridge to the provider and can be visible in raw protocol traces, model input and persisted rollouts. Do not put secrets in the file.
+Use a readable, nonempty UTF-8 regular file without NUL bytes. The controller reads the selected file on fresh creation. Its contents travel through `thread/start.developerInstructions` and can appear in traces, model input and persisted history. Keep secrets out of instructions. Omit the option for ordinary creation.
 
 ## Private deployment
 
@@ -70,13 +64,11 @@ codex-controller --config-file ./controller.conf --daemonize=false \
   codex-controller-unix remote --sun-path "$XDG_RUNTIME_DIR/review.sock"
 ```
 
-The unattended controller requires a grant. For observation without automatic acquisition use `codex-controller --config-file /dev/null codex-controller --json --events=false codex-controller-unix remote --sun-path "$XDG_RUNTIME_DIR/review.sock"`. The bridge’s first-frontend policy can grant authority even to a passive connection. Check the role. Use `release` and `acquire` for deliberate handover. Disable reception first. A late consuming reply may be counted as stale.
+The first frontend can receive control automatically. Check the role, then use `release` and `acquire` for handover. An unattended controller can claim a vacant grant. Stop it before taking exclusive control.
 
 ## Ask the first question
 
-Check `events status` for a `client.observations` record with `connected`, `providerReady` and `controller` true, a concrete `conversation` ID, and `state` set to `receiving`. The `specialized` flag confirms a successful creation with the selected procedure in the current binding history. False includes unknown provenance on a newly attached ID. Review `reason` and the existing counters if reception is suspended.
-
-With policy `context`, a single admitted measurement produces `inserted=1` and `started=0`. It becomes a named external result. No model request occurs until an operator asks a question. Unattended startup hides app-server notifications. Enter `watch on` to see the streamed answer and `turn/completed` in this terminal. Substitute the reported ID and choose either the plain or the skilled question.
+Use `start --cwd /work/probes` to create a conversation or `resume <id>` to attach to an existing one. `watch on` enables streamed notifications. Enter the returned thread ID in either example.
 
 ```text
 skills --cwd /work/probes
@@ -86,14 +78,8 @@ turn <id> --skill review-probe -- Is the last reading within range?
 
 `skills` lists the app-server default workspace. An explicit skill must be independently installed, enabled and uniquely discoverable in the target workspace. The controller sends the `$review-probe` mention and the returned name and path as a structured skill input. A discovery error, changed grant or different resolved workspace prevents the prompt. There is no persistent skill default. Use `turn <id> -- --skill literal -- text` or `new -- --skill literal -- text` for literal reserved syntax.
 
-For interactive creation, omit automatic reception with `codex-controller --config-file ./controller.conf codex-controller --events=false`. This form uses the default Unix endpoint unless the file selects another transport. Use `start --cwd /work/probes` to create only, or `new --cwd /work/probes --skill review-probe -- Check the reading` to create and ask once. For the grower’s fresh conversation, select another file in the application section with `codex-controller --config-file /dev/null codex-controller --instructions-file /procedures/grower.md`. The old thread retains its own procedure. Omitting the option preserves ordinary thread creation.
-
-Policy `display` shows the observation locally. Policy `turn` submits the named tool output with empty input. Automatic observations never receive a fabricated question or a skill selection. Native skills are resolved by Codex. The procedure and the MQTT document never substitute for one another.
+To create and ask once use `new --cwd /work/probes --skill review-probe -- Check the reading`. An existing conversation retains the procedure supplied at creation.
 
 ## Resume and stop
 
-`events disable` then `events enable` retains a known thread ID. Editing the procedure has no effect on a running or explicitly resumed thread. Stop the controller with `quit` and change `codex-controller.event-thread="new"` to the saved ID before restarting a persistent deployment. Remove the creation-only file entry if no further new threads need it. A fresh process with `new` requests a new conversation. For interactive attachment use `resume <id>`. Never retry an uncertain creation without reconciling its identity.
-
-The pinned Codex 0.162.1 server restored a context-backed conversation with its procedure after provider restart in the isolated test. An empty thread without a rollout could not be resumed. Preserve the same provider history and verify the ID after a restart. No replacement thread is created on a failed resume.
-
-Interactive EOF closes the client. Unattended mode stays running at EOF. To stop a shared deployment, use `events disable`, `release` and `quit`. Stop a separately owned bridge from its own terminal when its other clients no longer need it. For independent concurrent observation deployments, use separate bridges. Each frontend SDK instance supports one optional observation binding.
+Save the thread ID and preserve the provider history. An empty thread without a rollout may be unavailable after a restart. Reconcile the identity of an uncertain creation before issuing another creation request. Use `release` and `quit` to leave a shared deployment. Stop a separately owned bridge from its own terminal when its other clients no longer need it.

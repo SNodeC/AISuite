@@ -2,9 +2,7 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  */
 
-#include "ai/agent/Observation.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
-#include "ai/openai/codex/frontend/Observations.h"
 #include "ai/openai/codex/frontend/client/ClientConnection.h"
 #include "ai/openai/codex/frontend/client/StreamSocketContextFactory.h"
 #include "ai/openai/codex/protocol/RuntimePaths.h"
@@ -209,12 +207,6 @@ int main(int argc, char* argv[]) {
                             });
                         }
                     });
-                    selectedFlow->setOnFlowTerminated([&](const auto* flow) {
-                        if (eventLoopRunning && !shutdownRequested && !reconnectPending && flow == selectedFlow.get() &&
-                            session.starting()) {
-                            session.fail("bridge transport terminated during startup");
-                        }
-                    });
                 };
             }
         };
@@ -275,9 +267,6 @@ int main(int argc, char* argv[]) {
             if (!shutdownRequested) {
                 shutdownRequested = true;
                 reconnectPending = false;
-                if (sdk.observations().status().active()) {
-                    sdk.observations().disable();
-                }
                 if (input != nullptr) {
                     input->stop();
                 }
@@ -299,9 +288,7 @@ int main(int argc, char* argv[]) {
                 session.execute(parser.parse(line));
             },
             [&] {
-                if (!configuration->events()) {
-                    requestQuit();
-                }
+                requestQuit();
             },
             [&](std::string reason) {
                 presenter.error(reason);

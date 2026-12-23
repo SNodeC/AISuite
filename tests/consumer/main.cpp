@@ -1,6 +1,6 @@
 #include <ai/model/Provider.h>
+#include <ai/openai/codex/frontend/AutonomousController.h>
 #include <ai/openai/codex/frontend/CodexBridge.h>
-#include <ai/openai/codex/frontend/MqttSource.h>
 #include <ai/openai/codex/protocol/JsonLineFramer.h>
 #include <nlohmann/json.hpp>
 
@@ -17,26 +17,16 @@ int main() {
         [&failed](const std::string&) {
             failed = true;
         });
-    ai::openai::codex::frontend::CodexBridge sdk({});
+    ai::openai::codex::frontend::AutonomousController controller;
+    auto& observations = controller.bridge().observations();
     const ai::agent::ObservationBinding binding{.conversation = "example"};
-    const ai::openai::codex::frontend::MqttSource mqtt{"mqtt", "sample"};
-    const auto source = mqtt.reception();
-    const nlohmann::json publication{{"topic", "sample"},
-                                     {"id", 1},
-                                     {"receivedMs", 42},
-                                     {"qos", 0},
-                                     {"retained", false},
-                                     {"dup", false},
-                                     {"bytes", 2},
-                                     {"encoding", "base64"},
-                                     {"payload", "AP8="}};
-    const ai::model::Content content = ai::model::Document{source.server, publication.dump()};
+    const ai::agent::Observation offer{7, 1, 42, ai::agent::ObservationClock::now(), "{}"};
+    const ai::model::Content content = ai::model::Document{"example.sensor", offer.content};
     const auto& document = std::get<ai::model::Document>(content);
-    std::string id;
-    std::int64_t receivedMs = 0;
-    return binding.valid() && source.operation == "mqtt_wait" && received && !failed && sdk.observations().status().state == "disabled" &&
-                   source.decode(publication, id, receivedMs).empty() && id == "1" && receivedMs == 42 && document.source == "mqtt" &&
-                   document.text == publication.dump()
+    const bool registered = observations.addSource(7, {"example", "sensor"});
+
+    return binding.valid() && binding.capacity == 1 && registered && received && !failed && observations.status().state == "disabled" &&
+                   document.source == "example.sensor" && document.text == offer.content && !controller.ready()
                ? 0
                : 1;
 }

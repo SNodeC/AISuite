@@ -7,45 +7,27 @@
 #include <core/timer/Timer.h>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
 namespace ai::openai::codex::frontend {
     class CodexBridge;
 
-    struct McpSource {
-        using Json = nlohmann::json;
-        using Call = std::function<void(std::string, Json, std::function<void(const Json&)>)>;
-        using Ready = std::function<void(std::string)>;
-
-        // Borrow the document from this response only. No document and no timeout means failure.
-        struct Result {
-            const Json* document = nullptr;
-            bool timeout = false;
-        };
-        using Classify = Result (*)(const Json&) noexcept;
-
-        std::string server;
-        std::string operation;
-        Json arguments;
-        // Use Call and Ready only inline or inside a callback issued through Call.
-        std::function<void(bool, Call, Ready)> prepare;
-        Classify classify = nullptr;
-        // Decode metadata only. The server identity and admitted serialization belong to Observations.
-        std::function<std::string(const Json&, std::string& id, std::int64_t& receivedMs)> decode;
-    };
-
     class Observations {
     public:
         ~Observations();
         void onChange(agent::ObservationReceiver receiver);
-        void enable(agent::ObservationBinding binding, McpSource source);
-        void enable(agent::ObservationBinding binding, McpSource source, std::string developerInstructions);
+        void enable(agent::ObservationBinding binding, agent::SourceLabels labels, std::string developerInstructions = {});
+        bool addSource(agent::SourceId id, agent::SourceLabel label);
+        void removeSource(agent::SourceId id);
+        agent::Admission submit(agent::Observation offer);
         bool specialized() const;
         void suspend();
         void resume();
@@ -54,16 +36,22 @@ namespace ai::openai::codex::frontend {
 
     private:
         friend class CodexBridge;
-        explicit Observations(CodexBridge& sdk);
-        struct Reception : McpSource {
-            std::string instructions;
-            bool specialized = false;
+        friend class AutonomousController;
+        explicit Observations(CodexBridge& sdk, agent::ObservationClock::time_point (*now)());
+        using Clock = agent::ObservationClock;
+        struct Reservation {
+            agent::Observation offer;
+            agent::SourceLabel label;
         };
-        void bind(agent::ObservationBinding binding, std::shared_ptr<Reception> source);
+
         bool created(const std::string& id);
         void invalidate(std::string reason, bool disabled = false);
         void refuse(std::string reason);
-        void changed(const agent::Observation* observation = nullptr);
+        void changed();
+        void drain();
+        bool busy() const;
+        void dispatch();
+        void ready();
         void authority();
         void disconnected();
         void lifecycle(const nlohmann::json& message);
@@ -76,35 +64,35 @@ namespace ai::openai::codex::frontend {
         void submitted(const std::string& conversation, const nlohmann::json& message, const Terminals* early, bool event, bool retired);
         void finished(const std::string& status);
         template <typename Operation, typename Callback>
-        void request(nlohmann::json params, Callback callback, McpSource::Classify consuming = nullptr);
+        void request(nlohmann::json params, Callback callback);
         void begin();
-        void discover();
-        void checkSource();
-        nlohmann::json tool(std::string name, nlohmann::json arguments) const;
-        void receive(const nlohmann::json& result);
-        void rearm();
-        void disposition(bool freshRead = false);
-        void submit();
         bool authorized() const;
 
         CodexBridge& sdk_;
+        Clock::time_point (*now_)();
         agent::ObservationStatus status_;
-        std::shared_ptr<Reception> source_;
+        agent::SourceLabels labels_;
+        std::string instructions_;
+        bool specialized_ = false;
         std::shared_ptr<agent::ObservationReceiver> receiver_;
-        std::uint64_t epoch_ = 0;
+        std::shared_ptr<int> lifetime_ = std::make_shared<int>();
+        bool scheduled_ = false;
+        bool recoverable_ = true;
         std::uint64_t generation_ = 0;
-        enum class Pending { None, Request, Creation };
+        enum class Pending { None, Request, Creation, Submission };
         Pending pending_ = Pending::None;
         std::uint64_t activityRevision_ = 0;
         bool threadActive_ = false;
-        bool creationUnresolved_ = false;
+
         struct ThreadTurns {
-            std::map<std::string, bool> live; // True while cancellation is pending
+            std::set<std::string> live; // Including acknowledged interrupts awaiting a terminal event
             std::string lastTerminal;
         };
         std::optional<Turn> eventTurn_;
         std::map<std::string, ThreadTurns> turns_; // Retired on closure, archival or provider loss
-        std::optional<agent::Observation> held_;
+        std::optional<Reservation> slot_;
+        std::deque<Reservation> queue_;
+        Clock::time_point next_{};
         core::timer::Timer timer_;
     };
 } // namespace ai::openai::codex::frontend

@@ -139,10 +139,10 @@ int main() {
     run("external observation", [&] {
         auto wire = request();
         const std::string data = R"({"topic":"in","encoding":"base64","bytes":2,"payload":"AP8="})";
-        wire["input"][1] = {{"type", "function_call_output"}, {"namespace", "mqtt"}, {"name", "mqtt_wait"}, {"output", data}};
+        wire["input"][1] = {{"type", "function_call_output"}, {"namespace", "mqttmcp"}, {"name", "greenhouse"}, {"output", data}};
         const auto parsed = c::parseResponsesRequest(wire);
         const auto& document = std::get<n::Document>(parsed.request.messages.at(0).content.at(0));
-        test.expect(document.source == "mqtt.mqtt_wait" && document.text == data, "external document retains its source");
+        test.expect(document.source == "mqttmcp.greenhouse" && document.text == data, "external document retains its source");
         const auto body =
             ai::providers::anthropic::prepareRequest(parsed.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}})
                 .body;
@@ -152,7 +152,7 @@ int main() {
                         block.at("source").at("media_type") == "text/plain" && !block.contains("tool_use_id") &&
                         parsed.request.instructions == "Code carefully\n\nPreserve changes",
                     "Anthropic receives external data without a fabricated tool call or changed instructions");
-        wire["input"].push_back({{"type", "function_call_output"}, {"namespace", "mqtt"}, {"name", "mqtt_wait"}, {"output", "next"}});
+        wire["input"].push_back({{"type", "function_call_output"}, {"namespace", "mqttmcp"}, {"name", "greenhouse"}, {"output", "next"}});
         const auto batch = c::parseResponsesRequest(wire);
         const auto native =
             ai::providers::anthropic::prepareRequest(batch.request, {.apiKey = "fixture", .models = {{"test-claude", "Test Claude"}}}).body;

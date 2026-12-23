@@ -33,7 +33,7 @@ namespace ai::openai::codex::frontend {
         template <typename Operation>
         using EventHandler = std::function<void(typename Operation::Params&)>;
 
-        explicit CodexBridge(Sender sender);
+        explicit CodexBridge(Sender sender, agent::ObservationClock::time_point (*now)() = agent::ObservationClock::now);
 
         Observations& observations();
         void setSender(Sender sender);
@@ -82,62 +82,57 @@ namespace ai::openai::codex::frontend {
         }
 
         template <typename Operation>
-        bool respondError(const typename Operation::Params& request,
-                          int code,
-                          std::string_view message,
-                          nlohmann::json data = nullptr) {
+        bool respondError(const typename Operation::Params& request, int code, std::string_view message, nlohmann::json data = nullptr) {
             return sendServerError(request.jsonRpcId(), code, message, std::move(data));
         }
 
-#define AI_OPENAI_CODEX_DECLARE_CLIENT_REQUEST(OperationName, methodName)                                                     \
-    std::string methodName(                                                                                                   \
-        const generated::client_requests::OperationName::Params& params,                                                      \
-        ResponseHandler<generated::client_requests::OperationName> handler) {                                                 \
-        return request<generated::client_requests::OperationName>(params, std::move(handler));                                \
+#define AI_OPENAI_CODEX_DECLARE_CLIENT_REQUEST(OperationName, methodName)                                                                  \
+    std::string methodName(const generated::client_requests::OperationName::Params& params,                                                \
+                           ResponseHandler<generated::client_requests::OperationName> handler) {                                           \
+        return request<generated::client_requests::OperationName>(params, std::move(handler));                                             \
     }
         AI_OPENAI_CODEX_CLIENT_REQUESTS(AI_OPENAI_CODEX_DECLARE_CLIENT_REQUEST)
 #undef AI_OPENAI_CODEX_DECLARE_CLIENT_REQUEST
 
-#define AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_REQUEST(OperationName, methodName)                                      \
-    std::string methodName(ResponseHandler<generated::client_requests::OperationName> handler) {                              \
-        return request<generated::client_requests::OperationName>(std::move(handler));                                        \
+#define AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_REQUEST(OperationName, methodName)                                                    \
+    std::string methodName(ResponseHandler<generated::client_requests::OperationName> handler) {                                           \
+        return request<generated::client_requests::OperationName>(std::move(handler));                                                     \
     }
         AI_OPENAI_CODEX_PARAMETERLESS_CLIENT_REQUESTS(AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_REQUEST)
 #undef AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_REQUEST
 
-#define AI_OPENAI_CODEX_DECLARE_CLIENT_NOTIFICATION(OperationName, methodName)                                               \
-    bool methodName(const generated::client_notifications::OperationName::Params& params) {                                  \
-        return notify<generated::client_notifications::OperationName>(params);                                                \
+#define AI_OPENAI_CODEX_DECLARE_CLIENT_NOTIFICATION(OperationName, methodName)                                                             \
+    bool methodName(const generated::client_notifications::OperationName::Params& params) {                                                \
+        return notify<generated::client_notifications::OperationName>(params);                                                             \
     }
         AI_OPENAI_CODEX_CLIENT_NOTIFICATIONS(AI_OPENAI_CODEX_DECLARE_CLIENT_NOTIFICATION)
 #undef AI_OPENAI_CODEX_DECLARE_CLIENT_NOTIFICATION
 
-#define AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_NOTIFICATION(OperationName, methodName)                                 \
-    bool methodName() {                                                                                                       \
-        return notify<generated::client_notifications::OperationName>();                                                      \
+#define AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_NOTIFICATION(OperationName, methodName)                                               \
+    bool methodName() {                                                                                                                    \
+        return notify<generated::client_notifications::OperationName>();                                                                   \
     }
         AI_OPENAI_CODEX_PARAMETERLESS_CLIENT_NOTIFICATIONS(AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_NOTIFICATION)
 #undef AI_OPENAI_CODEX_DECLARE_PARAMETERLESS_CLIENT_NOTIFICATION
 
-#define AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_HANDLER(OperationName, methodName)                                            \
-    void on##OperationName(EventHandler<generated::server_requests::OperationName> handler) {                                 \
-        onServerRequest<generated::server_requests::OperationName>(std::move(handler));                                       \
+#define AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_HANDLER(OperationName, methodName)                                                          \
+    void on##OperationName(EventHandler<generated::server_requests::OperationName> handler) {                                              \
+        onServerRequest<generated::server_requests::OperationName>(std::move(handler));                                                    \
     }
         AI_OPENAI_CODEX_SERVER_REQUESTS(AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_HANDLER)
 #undef AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_HANDLER
 
-#define AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_RESPONSE(OperationName, methodName)                                          \
-    bool respondTo##OperationName(                                                                                           \
-        const generated::server_requests::OperationName::Params& request,                                                    \
-        const generated::server_requests::OperationName::Response& response) {                                               \
-        return respond<generated::server_requests::OperationName>(request, response);                                        \
+#define AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_RESPONSE(OperationName, methodName)                                                         \
+    bool respondTo##OperationName(const generated::server_requests::OperationName::Params& request,                                        \
+                                  const generated::server_requests::OperationName::Response& response) {                                   \
+        return respond<generated::server_requests::OperationName>(request, response);                                                      \
     }
         AI_OPENAI_CODEX_SERVER_REQUESTS(AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_RESPONSE)
 #undef AI_OPENAI_CODEX_DECLARE_SERVER_REQUEST_RESPONSE
 
-#define AI_OPENAI_CODEX_DECLARE_SERVER_NOTIFICATION_HANDLER(OperationName, methodName)                                       \
-    void on##OperationName(EventHandler<generated::server_notifications::OperationName> handler) {                            \
-        onServerNotification<generated::server_notifications::OperationName>(std::move(handler));                            \
+#define AI_OPENAI_CODEX_DECLARE_SERVER_NOTIFICATION_HANDLER(OperationName, methodName)                                                     \
+    void on##OperationName(EventHandler<generated::server_notifications::OperationName> handler) {                                         \
+        onServerNotification<generated::server_notifications::OperationName>(std::move(handler));                                          \
     }
         AI_OPENAI_CODEX_SERVER_NOTIFICATIONS(AI_OPENAI_CODEX_DECLARE_SERVER_NOTIFICATION_HANDLER)
 #undef AI_OPENAI_CODEX_DECLARE_SERVER_NOTIFICATION_HANDLER
@@ -173,6 +168,8 @@ namespace ai::openai::codex::frontend {
         }
 
         friend class Observations;
+        friend class AutonomousController;
+        std::optional<std::uint64_t> failedRefusals_;
         struct Pending {
             PendingHandler handler;
             std::string conversation;

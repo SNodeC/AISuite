@@ -26,9 +26,6 @@ namespace apps::codex_controller {
     struct ReplayCommand {
         std::uint64_t sequence = 0;
     };
-    struct EventsCommand {
-        std::string action;
-    };
     struct ControllerAcquireCommand {};
     struct ControllerReleaseCommand {};
     struct ThreadListCommand {
@@ -66,7 +63,6 @@ namespace apps::codex_controller {
                                        WatchCommand,
                                        SnapshotCommand,
                                        ReplayCommand,
-                                       EventsCommand,
                                        ControllerAcquireCommand,
                                        ControllerReleaseCommand,
                                        ThreadListCommand,

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <core/EventReceiver.h>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <ranges>
@@ -21,13 +22,16 @@ namespace ai::openai::codex::frontend {
         // Qualified against both model request paths. Count the complete compact UTF-8 document.
         constexpr std::size_t MaxDocumentBytes = 8192;
 
-        std::int64_t nowMs() {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        using namespace std::chrono;
+        using agent::Admission;
+        bool valid(const agent::SourceLabel& label) {
+            return !label.nameSpace.empty() && !label.name.empty();
         }
     } // namespace
 
-    Observations::Observations(CodexBridge& sdk)
-        : sdk_(sdk) {
+    Observations::Observations(CodexBridge& sdk, Clock::time_point (*now)())
+        : sdk_(sdk)
+        , now_(now) {
     }
 
     Observations::~Observations() {
@@ -42,15 +46,67 @@ namespace ai::openai::codex::frontend {
         receiver_ = receiver ? std::make_shared<agent::ObservationReceiver>(std::move(receiver)) : nullptr;
     }
 
-    void Observations::changed(const agent::Observation* observation) {
-        try {
-            if (const auto receiver = receiver_) {
-                const auto snapshot = status_;
-                (*receiver)(snapshot, observation);
-            }
-        } catch (...) {
-            std::clog << "codex-frontend: observation callback failed\n";
+    void Observations::changed() {
+        status_.queued = queue_.size();
+        status_.inFlight = slot_ || pending_ == Pending::Submission;
+        status_.running = eventTurn_.has_value();
+        if (!scheduled_) {
+            scheduled_ = true;
+            core::EventReceiver::atNextTick(lifetime_, [this, epoch = status_.generation] {
+                scheduled_ = false;
+                if (epoch == status_.generation) {
+                    drain();
+                } else {
+                    changed();
+                }
+            });
         }
+    }
+
+    bool Observations::addSource(agent::SourceId id, agent::SourceLabel label) {
+        return valid(label) && labels_.emplace(id, std::move(label)).second;
+    }
+
+    void Observations::removeSource(agent::SourceId id) {
+        labels_.erase(id);
+        status_.discarded += std::erase_if(queue_, [id](const Reservation& item) {
+            return item.offer.source == id;
+        });
+        if (slot_ && slot_->offer.source == id) {
+            ++status_.discarded;
+            slot_.reset();
+        }
+        changed();
+    }
+
+    Admission Observations::submit(agent::Observation offer) {
+        ++status_.offered;
+        auto result = Admission::Rejected;
+        const auto now = now_();
+        const auto& binding = status_.binding;
+        const auto source = labels_.find(offer.source);
+        if (!authorized() || status_.state != "ready" || source == labels_.end() || offer.received > now ||
+            offer.received <= now - milliseconds(binding.maxAgeMs) || offer.content.size() > static_cast<std::size_t>(binding.maxBytes) ||
+            (binding.policy != "display" && offer.content.size() > MaxDocumentBytes)) {
+            ++status_.rejected;
+        } else if (!slot_ && queue_.empty() && pending_ == Pending::None && now >= next_ && !busy()) {
+            slot_.emplace(std::move(offer), source->second);
+            result = Admission::Accepted;
+        } else if (!binding.capacity) {
+            ++status_.displaced;
+            result = Admission::Displaced;
+        } else {
+            result = Admission::Accepted;
+            if (queue_.size() == static_cast<std::size_t>(binding.capacity)) {
+                queue_.pop_front();
+                ++status_.displaced;
+                result = Admission::Replaced;
+            }
+            queue_.emplace_back(std::move(offer), source->second);
+        }
+        changed();
+
+        return result;
     }
 
     bool Observations::authorized() const {
@@ -61,15 +117,18 @@ namespace ai::openai::codex::frontend {
     void Observations::authority() {
         if (status_.active() && !authorized()) {
             invalidate(sdk_.isController() ? "provider unavailable" : "controller lost");
+            recoverable_ = true;
         }
     }
 
     void Observations::invalidate(std::string reason, bool disabled) {
-        if (status_.active() || (disabled && status_.state != "disabled") || (reason == "user" && status_.reason == "binding replaced")) {
-            ++epoch_;
+        if (status_.active() || (disabled && status_.state != "disabled")) {
+            ++status_.generation;
+            recoverable_ = false;
             timer_.cancel();
-            status_.dropped += held_.has_value();
-            held_.reset();
+            status_.discarded += queue_.size() + slot_.has_value();
+            queue_.clear();
+            slot_.reset();
             // A sender may retire this grant inline, before handing off an unseen target.
             for (auto& [key, request] : sdk_.pending_) {
                 if (!request.interrupt.empty() && !request.handedOff &&
@@ -80,14 +139,13 @@ namespace ai::openai::codex::frontend {
             activityRevision_ = 0;
             threadActive_ = false;
             status_.state = disabled ? "disabled" : "suspended";
-            const bool unresolved = creationUnresolved_ && reason != "binding replaced";
+            const bool unresolved = status_.creationUnresolved && reason != "binding replaced";
             status_.reason = unresolved ? (disabled ? "creation unresolved" : "creation unresolved, " + reason) : std::move(reason);
             changed();
         }
     }
 
     void Observations::refuse(std::string reason) {
-        ++status_.refused;
         invalidate(std::move(reason));
     }
 
@@ -101,165 +159,143 @@ namespace ai::openai::codex::frontend {
 
     void Observations::resume() {
         if (status_.state == "suspended" && (status_.binding.conversation != "new" || pending_ == Pending::Creation)) {
-            bind(status_.binding, source_);
+            enable(status_.binding, labels_, instructions_);
         }
-    }
-
-    void Observations::enable(agent::ObservationBinding binding, McpSource source) {
-        enable(std::move(binding), std::move(source), {});
-    }
-
-    void Observations::enable(agent::ObservationBinding binding, McpSource source, std::string developerInstructions) {
-        bind(std::move(binding), std::make_shared<Reception>(Reception{std::move(source), std::move(developerInstructions)}));
     }
 
     bool Observations::specialized() const {
-        return source_ && source_->specialized;
+        return specialized_;
     }
 
     bool Observations::created(const std::string& id) {
-        creationUnresolved_ = id.empty() || id == "new";
-        if (!creationUnresolved_) {
+        status_.creationUnresolved = id.empty() || id == "new";
+        if (!status_.creationUnresolved) {
             status_.binding.conversation = id;
-            source_->specialized = !source_->instructions.empty();
-            source_->instructions = {};
+            specialized_ = !instructions_.empty();
+            instructions_.clear();
         }
-        return !creationUnresolved_;
+
+        return !status_.creationUnresolved;
     }
 
-    void Observations::bind(agent::ObservationBinding binding, std::shared_ptr<Reception> source) {
-        // The retiring receiver may synchronously replace or disarm the binding.
-        const auto next = epoch_ + 1;
+    void Observations::enable(agent::ObservationBinding binding, agent::SourceLabels labels, std::string instructions) {
         if (status_.active()) {
             invalidate("binding replaced");
         } else {
-            ++epoch_;
+            ++status_.generation;
         }
-        if (epoch_ == next) {
-            const bool creating = binding.conversation == "new";
-            if (pending_ == Pending::Creation &&
-                (!creating || binding.workspace != status_.binding.workspace || source->instructions != source_->instructions)) {
-                pending_ = Pending::Request;
-            }
-            if (!creating) {
-                source->specialized = binding.conversation == status_.binding.conversation && specialized();
-                source->instructions = {};
-            }
-            generation_ = sdk_.providerGeneration();
-            status_.binding = std::move(binding);
-            source_ = std::move(source);
-            status_.state = pending_ != Pending::None ? "draining" : "checking";
-            status_.reason = creationUnresolved_ ? "creation unresolved" : "";
-            if (creating && creationUnresolved_) {
-                refuse("reconcile the thread ID before re-enabling");
-            } else if (creating && !status_.binding.workspace.starts_with('/')) {
-                refuse("new conversation requires a separate absolute workspace");
-            } else if (!status_.binding.valid() || source_->server.empty() || source_->operation.empty() ||
-                       !source_->arguments.is_object() || !source_->classify || !source_->decode) {
-                refuse("invalid observation binding");
-            } else if (!authorized()) {
-                refuse("ready provider and controller required");
-            } else if (pending_ != Pending::None) {
-                changed();
-            } else {
-                begin();
-            }
+        const bool creating = binding.conversation == "new";
+        if (pending_ == Pending::Creation &&
+            (!creating || binding.workspace != status_.binding.workspace || instructions != instructions_)) {
+            pending_ = Pending::Request;
+        }
+        specialized_ = !creating && binding.conversation == status_.binding.conversation && specialized_;
+        instructions_ = creating ? std::move(instructions) : "";
+        labels_ = std::move(labels);
+        generation_ = sdk_.providerGeneration();
+        status_.binding = std::move(binding);
+        status_.state = pending_ != Pending::None ? "draining" : "checking";
+        status_.reason.clear();
+        if (creating && status_.creationUnresolved) {
+            refuse("reconcile the thread ID before re-enabling");
+        } else if (creating && !status_.binding.workspace.starts_with('/')) {
+            refuse("new conversation requires a separate absolute workspace");
+        } else if (!status_.binding.valid() || !std::ranges::all_of(labels_ | std::views::values, valid)) {
+            refuse("invalid observation binding");
+        } else if (!authorized()) {
+            refuse("ready provider and controller required");
+        } else if (pending_ == Pending::None) {
+            begin();
+        } else {
+            changed();
         }
     }
 
     template <typename Operation, typename Callback>
-    void Observations::request(Json params, Callback callback, McpSource::Classify consuming) {
+    void Observations::request(Json params, Callback callback) {
         if (authorized() && pending_ == Pending::None) {
-            pending_ = std::is_same_v<Operation, ThreadStart> ? Pending::Creation : Pending::Request;
-            sdk_.requestTyped<Operation>(
-                std::make_optional(std::move(params)),
-                [this, epoch = epoch_, callback = std::move(callback), consuming](typename Operation::Response& response) {
-                    constexpr bool creation = std::is_same_v<Operation, ThreadStart>;
-                    constexpr bool submission = std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems>;
-                    const auto pending = std::exchange(pending_, Pending::None);
-                    const auto code = response.jsonRpcErrorCode();
-                    const bool lost = (code == -32020 && epoch != epoch_) || code == -32002;
-                    status_.uncertain += lost && (consuming || creation || submission);
-                    if (creation && lost) {
-                        creationUnresolved_ = true;
-                        status_.reason = "creation unresolved";
-                    }
-                    const bool current = epoch == epoch_ && authorized();
-                    // A submitted operation can settle after revocation. Only its grant may rearm.
-                    if (std::is_same_v<Operation, ThreadInjectItems> && response) {
-                        ++status_.inserted;
-                    } else if (submission && !response && !current && !lost) {
-                        ++status_.refused;
-                    }
-                    if (!current) {
-                        // A disarmed creation still has an identity. Never silently retry it on resume.
-                        if constexpr (creation) {
-                            if (pending == Pending::Creation || (lost && status_.binding.conversation == "new")) {
-                                const bool known = response && created(response.thread().id().value_or(""));
-                                if (!known && authorized()) {
-                                    refuse("thread/start did not confirm a conversation");
-                                }
-                            }
+            pending_ = std::is_same_v<Operation, ThreadStart>
+                           ? Pending::Creation
+                           : (std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems> ? Pending::Submission
+                                                                                                                   : Pending::Request);
+            try {
+                sdk_.requestTyped<Operation>(
+                    std::make_optional(std::move(params)),
+                    [this, epoch = status_.generation, callback = std::move(callback)](typename Operation::Response& response) {
+                        constexpr bool creation = std::is_same_v<Operation, ThreadStart>;
+                        constexpr bool submission = std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems>;
+                        const auto pending = std::exchange(pending_, Pending::None);
+                        const auto code = response.jsonRpcErrorCode();
+                        const bool lost = code == -32020 || code == -32002;
+                        status_.uncertain += lost && submission;
+                        if (creation && lost) {
+                            status_.creationUnresolved = true;
+                            status_.reason = "creation unresolved";
                         }
-                        if (consuming && response && response.getPayload().contains("structuredContent") &&
-                            consuming(response.getPayload().at("structuredContent")).document) {
-                            ++status_.stale;
+                        const bool current = epoch == status_.generation && authorized();
+                        // A submitted operation can settle after revocation. Only its grant may rearm.
+                        if (std::is_same_v<Operation, ThreadInjectItems> && response) {
+                            ++status_.inserted;
+                        } else if (submission && !response && !lost) {
+                            ++status_.refused;
                         }
                         changed();
-                        // Only an explicit new grant can have requested a start during drain.
-                        if (status_.state == "draining" && authorized()) {
-                            begin();
-                        }
-                    } else if (!response) {
-                        refuse(lost                               ? "transport failure, outcome uncertain"
-                               : code == -32020 || code == -32021 ? "local transport refused request"
-                                                                  : std::string(Operation::method) + " refused");
-                    } else if constexpr (submission) {
-                        (this->*callback)();
-                    } else {
-                        try {
-                            if constexpr (std::is_same_v<Operation, McpServerToolCall>) {
-                                if (response.isError().value_or(false) || !response.structuredContent().is_object()) {
-                                    refuse("MCP tool failure");
-                                } else {
-                                    callback(response.structuredContent());
+                        if (!current) {
+                            // A disarmed creation still has an identity. Never silently retry it on resume.
+                            if constexpr (creation) {
+                                if (pending == Pending::Creation || (lost && status_.binding.conversation == "new")) {
+                                    const bool known = response && created(response.thread().id().value_or(""));
+                                    if (!known && authorized()) {
+                                        refuse("thread/start did not confirm a conversation");
+                                    }
                                 }
-                            } else {
+                            }
+                            // Only an explicit new grant can have requested a start during drain.
+                            if (status_.state == "draining" && authorized()) {
+                                begin();
+                            }
+                        } else if (!response) {
+                            refuse(lost             ? "transport failure, outcome uncertain"
+                                   : code == -32021 ? "local transport refused request"
+                                                    : std::string(Operation::method) + " refused");
+                        } else if constexpr (!submission) {
+                            try {
                                 callback(response.getPayload());
-                            }
-                        } catch (...) {
-                            if (epoch == epoch_ && authorized()) {
-                                if constexpr (creation) {
-                                    creationUnresolved_ = true;
-                                    ++status_.uncertain;
+                            } catch (...) {
+                                if (epoch == status_.generation && authorized()) {
+                                    if constexpr (creation) {
+                                        status_.creationUnresolved = true;
+                                    }
+                                    refuse("invalid observation response");
                                 }
-                                refuse("invalid observation response");
                             }
                         }
-                    }
-                },
-                true);
+                    },
+                    true);
+            } catch (...) {
+                // A throwing sender has already disconnected and settled every pending operation.
+                std::clog << "codex-frontend: observation send failed\n";
+            }
         }
     }
 
     void Observations::begin() {
         status_.state = "checking";
-        const auto epoch = epoch_;
         changed();
         const auto& b = status_.binding;
-        if (epoch == epoch_ && b.conversation == "new") {
+        if (b.conversation == "new") {
             Json params{{"cwd", b.workspace}};
-            if (!source_->instructions.empty()) {
-                params["developerInstructions"] = source_->instructions;
+            if (!instructions_.empty()) {
+                params["developerInstructions"] = instructions_;
             }
             request<ThreadStart>(std::move(params), [this](const Json& result) {
                 if (!created(result.at("thread").at("id").get<std::string>()) || !status_.binding.valid()) {
                     refuse("missing conversation");
                 } else {
-                    discover();
+                    ready();
                 }
             });
-        } else if (epoch == epoch_) {
+        } else {
             request<ThreadRead>({{"threadId", b.conversation}}, [this, revision = activityRevision_](const Json& result) {
                 const auto& thread = result.at("thread");
                 const auto& type = thread.at("status").at("type");
@@ -273,7 +309,7 @@ namespace ai::openai::codex::frontend {
                         const auto& loaded = resumed.at("thread");
                         const bool match = loaded.at("id") == status_.binding.conversation;
                         if (match && loaded.at("status").at("type") == "idle") {
-                            discover();
+                            ready();
                         } else if (match && revision != activityRevision_ && loaded.at("status").at("type") == "active") {
                             begin();
                         } else {
@@ -284,208 +320,158 @@ namespace ai::openai::codex::frontend {
                     if (revision == activityRevision_) {
                         threadActive_ = type == "active";
                     }
-                    discover();
+                    ready();
                 }
             });
         }
     }
 
-    void Observations::discover() {
-        // The authorized start, read or cold resume has confirmed the selected ID before MCP discovery.
-        creationUnresolved_ = false;
+    void Observations::ready() {
+        status_.creationUnresolved = false;
+        status_.state = "ready";
         status_.reason.clear();
-        const auto& b = status_.binding;
-        request<McpServerStatusList>({{"threadId", b.conversation}, {"serverName", source_->server}}, [this](const Json& result) {
-            const bool found = std::ranges::any_of(result.at("data"), [this](const Json& server) {
-                return server.at("name") == source_->server && server.at("tools").contains(source_->operation);
-            });
-            if (found) {
-                checkSource();
-            } else {
-                refuse(source_->operation + " unavailable");
-            }
-        });
-    }
-
-    Json Observations::tool(std::string name, Json arguments) const {
-        return {{"threadId", status_.binding.conversation},
-                {"server", source_->server},
-                {"tool", std::move(name)},
-                {"arguments", std::move(arguments)}};
-    }
-
-    void Observations::checkSource() {
-        const auto ready = [this, epoch = epoch_](std::string error) {
-            if (epoch == epoch_ && authorized()) {
-                if (!error.empty()) {
-                    refuse(std::move(error));
-                } else if (pending_ == Pending::None && !held_) {
-                    status_.state = "receiving";
-                    request<McpServerToolCall>(
-                        tool(source_->operation, source_->arguments),
-                        [this](const Json& result) {
-                            receive(result);
-                        },
-                        source_->classify);
-                    changed();
-                }
-            }
-        };
-        if (const auto source = source_; source->prepare) {
-            try {
-                source->prepare(
-                    status_.state == "checking",
-                    [this, epoch = epoch_](std::string name, Json args, auto callback) {
-                        if (epoch == epoch_) {
-                            request<McpServerToolCall>(tool(std::move(name), std::move(args)), std::move(callback));
-                        }
-                    },
-                    ready);
-            } catch (...) {
-                ready("invalid observation response");
-            }
-        } else {
-            ready({});
-        }
-    }
-
-    void Observations::receive(const Json& result) {
-        const auto& b = status_.binding;
-        const auto source = source_;
-        const auto epoch = epoch_;
-        const auto outcome = source->classify(result);
-        if (outcome.timeout) {
-            ++status_.timeouts;
-            checkSource();
-        } else if (outcome.document) {
-            agent::Observation observation{source_->server, {}, 0, outcome.document->dump()};
-            std::string rejection;
-            if (observation.content.size() > static_cast<std::size_t>(b.maxBytes)) {
-                rejection = "size limit";
-            } else if (b.policy != "display" && observation.content.size() > MaxDocumentBytes) {
-                rejection = "Codex document limit";
-            } else {
-                rejection = source->decode(*outcome.document, observation.id, observation.receivedMs);
-                const auto now = nowMs();
-                if (rejection.empty() && (observation.receivedMs > now || observation.receivedMs < now - b.maxAgeMs)) {
-                    rejection = "outside observation lifetime";
-                }
-            }
-            if (epoch != epoch_) {
-                ++status_.stale;
-                changed();
-            } else if (!status_.admit(std::move(rejection))) {
-                rearm();
-            } else {
-                status_.state = "processing";
-                const bool display = b.policy == "display";
-                changed(&observation);
-                if (epoch != epoch_ || !authorized()) {
-                    if (!display) {
-                        ++status_.dropped;
-                        changed();
-                    }
-                } else if (display) {
-                    rearm();
-                } else {
-                    held_ = std::move(observation);
-                    const auto remaining = held_->receivedMs + b.maxAgeMs - nowMs();
-                    timer_ = core::timer::Timer::singleshotTimer(
-                        [this] {
-                            held_.reset();
-                            ++status_.dropped;
-                            status_.reason = "deferred observation expired";
-                            if (pending_ == Pending::None) {
-                                rearm();
-                            }
-                        },
-                        static_cast<double>(std::max<std::int64_t>(1, remaining)) / 1000.0);
-                    disposition();
-                }
-            }
-        } else {
-            refuse("invalid reception outcome");
-        }
-    }
-
-    void Observations::rearm() {
-        timer_.cancel();
-        status_.state = "cooldown";
-        timer_ = core::timer::Timer::singleshotTimer(
-            [this] {
-                if (authorized()) {
-                    checkSource();
-                }
-            },
-            status_.binding.intervalMs / 1000.0);
         changed();
     }
 
-    void Observations::disposition(bool freshRead) {
-        if (authorized() && held_ && pending_ == Pending::None) {
-            const auto& binding = status_.binding;
-            const bool awaitingOutcome = eventTurn_ && (binding.policy == "turn" || eventTurn_->first == binding.conversation);
-            const auto turns = turns_.find(binding.conversation);
-            bool busy = threadActive_ || awaitingOutcome || (turns != turns_.end() && !turns->second.live.empty());
-            bool cancelling = turns != turns_.end() && std::ranges::any_of(turns->second.live | std::views::values, std::identity{});
-            for (const auto& [key, request] : sdk_.pending_) {
-                if (!request.retired && request.conversation == binding.conversation) {
-                    busy = true;
-                    cancelling = cancelling || !request.interrupt.empty();
+    bool Observations::busy() const {
+        const auto& binding = status_.binding;
+        const auto turns = turns_.find(binding.conversation);
+        const bool waiting = eventTurn_ && (binding.policy == "turn" || eventTurn_->first == binding.conversation);
+
+        return binding.policy != "display" && (threadActive_ || waiting || (turns != turns_.end() && !turns->second.live.empty()) ||
+                                               std::ranges::any_of(sdk_.pending_ | std::views::values, [&](const auto& request) {
+                                                   return !request.retired && request.conversation == binding.conversation;
+                                               }));
+    }
+
+    void Observations::drain() {
+        timer_.cancel();
+        authority();
+        const auto now = now_();
+        const auto& b = status_.binding;
+        const auto age = milliseconds(b.maxAgeMs);
+        const auto expired = [&](const Reservation& item) {
+            return now >= item.offer.received + age;
+        };
+        status_.expired += std::erase_if(queue_, expired);
+        if (slot_ && expired(*slot_)) {
+            slot_.reset();
+            ++status_.expired;
+        }
+
+        const bool blocked = busy();
+        if (blocked && slot_) {
+            if (queue_.size() < static_cast<std::size_t>(b.capacity)) {
+                queue_.push_front(std::move(*slot_));
+            } else {
+                ++status_.displaced;
+            }
+            slot_.reset();
+        }
+
+        const bool available = authorized() && status_.state == "ready" && pending_ == Pending::None && !blocked;
+        if (available && now >= next_ && !slot_ && !queue_.empty()) {
+            slot_ = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        status_.queued = queue_.size();
+        status_.inFlight = slot_ || pending_ == Pending::Submission;
+
+        auto wake = Clock::time_point::max();
+        if (!queue_.empty()) {
+            const auto first = std::ranges::min_element(queue_, {}, [](const Reservation& r) {
+                return r.offer.received;
+            });
+            wake = first->offer.received + age;
+            if (available && now < next_) {
+                wake = std::min(wake, next_);
+            }
+        }
+        if (slot_) {
+            wake = std::min(wake, slot_->offer.received + age);
+        }
+        if (wake != Clock::time_point::max()) {
+            timer_ = core::timer::Timer::singleshotTimer(
+                [this] {
+                    changed();
+                },
+                std::max(0.000001, duration<double>(wake - now).count()));
+        }
+
+        if (slot_ && available && b.policy == "display") {
+            const auto value = std::move(slot_->offer);
+            const auto epoch = status_.generation;
+            slot_.reset();
+            next_ = now + milliseconds(b.intervalMs);
+            const auto weak = std::weak_ptr(lifetime_);
+            bool displayed = false;
+            if (const auto receiver = receiver_) {
+                const auto snapshot = status_;
+                try {
+                    (*receiver)(snapshot, &value);
+                    displayed = true;
+                } catch (...) {
+                    std::clog << "codex-frontend: display callback failed\n";
                 }
             }
-            if (busy) {
-                if (status_.state != "deferred") {
-                    ++status_.deferred;
+            if (!weak.expired()) {
+                status_.displayed += displayed;
+                status_.discarded += !displayed;
+                if (!displayed && status_.generation == epoch) {
+                    status_.reason = "display unavailable";
                 }
-                const auto reason = cancelling ? "cancelling" : "active turn";
-                if (status_.state != "deferred" || status_.reason != reason) {
-                    status_.state = "deferred";
-                    status_.reason = reason;
-                    changed();
-                }
-            } else if (freshRead) {
-                submit();
-            } else {
-                request<ThreadRead>({{"threadId", binding.conversation}}, [this, revision = activityRevision_](const Json& result) {
+                changed();
+            }
+        } else {
+            const auto weak = std::weak_ptr(lifetime_);
+            if (slot_ && available) {
+                request<ThreadRead>({{"threadId", b.conversation}}, [this, revision = activityRevision_](const Json& result) {
                     const auto& thread = result.at("thread");
                     const auto& type = thread.at("status").at("type");
                     const bool fresh = revision == activityRevision_;
                     if (thread.at("id") != status_.binding.conversation ||
                         (fresh && (thread.value("archived", false) || (type != "idle" && type != "active")))) {
                         refuse("conversation unavailable");
-                    } else if (!held_) {
-                        rearm();
                     } else {
                         if (fresh) {
                             threadActive_ = type == "active";
                         }
-                        disposition(fresh);
+                        if (fresh && slot_ && !busy()) {
+                            dispatch();
+                        } else {
+                            changed();
+                        }
                     }
                 });
+            }
+            if (!weak.expired() && receiver_) {
+                const auto receiver = receiver_;
+                const auto snapshot = status_;
+                try {
+                    (*receiver)(snapshot, nullptr);
+                } catch (...) {
+                    std::clog << "codex-frontend: observation callback failed\n";
+                }
             }
         }
     }
 
-    void Observations::submit() {
-        timer_.cancel();
+    void Observations::dispatch() {
         const auto& b = status_.binding;
-        const auto observation = std::move(*held_);
-        held_.reset();
-        if (nowMs() - observation.receivedMs > b.maxAgeMs) {
-            ++status_.dropped;
-            status_.reason = "observation expired";
-            rearm();
+        const auto item = std::move(*slot_);
+        slot_.reset();
+        const auto now = now_();
+        if (now >= item.offer.received + milliseconds(b.maxAgeMs)) {
+            ++status_.expired;
+            changed();
         } else {
-            status_.reason.clear();
-            Json output{{"namespace", source_->server}, {"name", source_->operation}, {"output", observation.content}};
+            next_ = now + milliseconds(b.intervalMs);
+            Json output{{"namespace", item.label.nameSpace}, {"name", item.label.name}, {"output", item.offer.content}};
             if (b.policy == "context") {
                 output["type"] = "function_call_output";
-                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}},
-                                           &Observations::rearm);
+                request<ThreadInjectItems>({{"threadId", b.conversation}, {"items", Json::array({std::move(output)})}}, nullptr);
             } else {
-                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}},
-                                   &Observations::rearm);
+                request<TurnStart>({{"threadId", b.conversation}, {"input", Json::array()}, {"toolOutput", std::move(output)}}, nullptr);
             }
         }
     }
@@ -493,9 +479,10 @@ namespace ai::openai::codex::frontend {
     void Observations::disconnected() {
         turns_.clear();
         const bool unresolved = std::exchange(eventTurn_, std::nullopt).has_value();
-        status_.uncertain += unresolved;
+        status_.unresolved += unresolved;
         if (status_.active()) {
             invalidate(sdk_.connectionId() ? "provider disconnected" : "frontend disconnected");
+            recoverable_ = true;
         } else if (unresolved) {
             changed();
         }
@@ -518,25 +505,29 @@ namespace ai::openai::codex::frontend {
                     finished(outcome->second);
                 }
                 if (current) {
-                    disposition();
+                    changed();
                 }
             } else if (name.empty() || early->overflow) {
-                if (event) {
+                if (event && name.empty()) {
                     ++status_.uncertain;
+                } else if (event) {
+                    ++status_.unresolved;
                 }
                 if (current) {
                     invalidate(name.empty() ? "turn identity unavailable" : "turn ordering uncertain");
                 }
             } else {
                 if (!retired) {
-                    turns_[conversation].live.try_emplace(name, false);
+                    turns_[conversation].live.insert(name);
                 }
-                if (event) {
+                if (event && retired) {
+                    ++status_.unresolved;
+                } else if (event) {
                     eventTurn_.emplace(conversation, name);
                 }
             }
         } else if (current) {
-            disposition();
+            changed();
         }
     }
 
@@ -548,7 +539,7 @@ namespace ai::openai::codex::frontend {
         } else if (status == "failed") {
             ++status_.failed;
         } else {
-            ++status_.uncertain;
+            ++status_.unresolved;
         }
     }
 
@@ -570,6 +561,11 @@ namespace ai::openai::codex::frontend {
                 const auto status = field("status");
                 if (closed) {
                     turns_.erase(thread);
+                    if (eventTurn_ && eventTurn_->first == thread) {
+                        eventTurn_.reset();
+                        ++status_.unresolved;
+                        changed();
+                    }
                 } else {
                     auto& turns = turns_[thread];
                     completed = turns.live.erase(id) != 0 || turns.lastTerminal != id || outcome;
@@ -600,26 +596,23 @@ namespace ai::openai::codex::frontend {
                     invalidate("conversation unavailable");
                 } else if (method == "turn/started" && !id.empty()) {
                     ++activityRevision_;
-                    turns_[thread].live.try_emplace(id, false);
+                    turns_[thread].live.insert(id);
+                    changed();
                 } else if (method == "thread/status/changed") {
                     const auto status = params->find("status");
                     const auto type = status != params->end() && status->is_object() ? status->value("type", Json()) : Json();
                     if (type == "active" || type == "idle") {
                         ++activityRevision_;
                         threadActive_ = type == "active";
-                        if (!threadActive_) {
-                            disposition();
-                        }
+                        changed();
                     } else {
                         invalidate("conversation unavailable");
                     }
                 } else if (completed) {
                     ++activityRevision_;
                     threadActive_ = false;
-                    disposition();
+                    changed();
                 }
-            } else if (outcome) {
-                disposition();
             }
             if (outcome) {
                 changed();

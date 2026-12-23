@@ -31,7 +31,6 @@ namespace apps::codex_controller {
 
         ~ClientSession();
         bool failed() const;
-        bool starting() const;
         void fail(std::string message);
         void execute(ParsedCommand command);
 
@@ -49,14 +48,8 @@ namespace apps::codex_controller {
         void submit(PromptCommand command, std::string path = {}, std::string workspace = {});
         bool current(std::uint64_t grant);
         std::uint64_t grant_ = 0;
-        void startup(const nlohmann::json& message);
-        void ready();
-        nlohmann::json eventReport() const;
-        void events(const std::string& action);
         const Configuration& configuration_;
-        enum class Startup { Enable, Pause, Disarmed, Paused, Done, Failed };
-        Startup startup_;
-        bool claiming_ = false;
+        bool failed_ = false;
 
         ai::openai::codex::frontend::CodexBridge& sdk_;
         Presenter& presenter_;

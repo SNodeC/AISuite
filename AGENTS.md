@@ -4,6 +4,8 @@
 
 Canonical source: `/home/voc/projects/snodec/AISuite`. Persistent agent builds use `/home/voc/projects/snodec/build/codex/AISuite/<configuration>`; manual builds use `/home/voc/projects/snodec/build/qtcreator/AISuite/<configuration>`. Temporary builds use `/tmp/codex/build/AISuite/<task>`. Additional checkouts require owner approval. Never install verification packages on the host.
 
+The push SDK build uses `/home/voc/projects/snodec/build/codex/AISuite/agent-v4` with the private `sdk` installation and `consumer` build.
+
 The GCC Release build for the local stdio deployment uses `/home/voc/projects/snodec/build/codex/AISuite/local-stdio-release/` with the matching SNode.C stage at `/home/voc/projects/snodec/build/codex/snode.c/local-stdio-release/root/usr/local/`.
 
 The observation integration uses `/home/voc/projects/snodec/build/codex/AISuite/observations` (GCC Release and private `stage`), `observations-consumer` and `observations-gcc-asan` under the same parent. `observations-asan` is the distinct Clang configuration. For the post-review SDK qualification, use the separate `obs-cr` (GCC Release and private `stage`), `obs-cr-consumer` and `obs-cr-asan` profiles under the same parent to preserve the published revision’s build products. For runtime-operation qualification use `obs-runtime` with its private `stage`, `obs-runtime-asan` and `obs-runtime-consumer` under the same parent. The unchanged UI builds against that stage in `/home/voc/projects/snodec/build/codex/CodexUI/obs-runtime`. The matching framework stage is `/home/voc/projects/snodec/build/codex/snode.c/mqttmcp-79fcd5d-gcc/stage`.

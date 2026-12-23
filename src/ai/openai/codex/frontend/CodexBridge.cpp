@@ -26,8 +26,8 @@ namespace ai::openai::codex::frontend {
         return observations_;
     }
 
-    CodexBridge::CodexBridge(Sender sender)
-        : observations_(*this) {
+    CodexBridge::CodexBridge(Sender sender, agent::ObservationClock::time_point (*now)())
+        : observations_(*this, now) {
         setSender(std::move(sender));
     }
 
@@ -64,7 +64,7 @@ namespace ai::openai::codex::frontend {
             if (request) {
                 const auto& pending = request.mapped();
                 if (!pending.retired && !pending.interrupt.empty() && !payload->contains("error")) {
-                    observations_.turns_[pending.conversation].live[pending.interrupt] = true;
+                    observations_.turns_[pending.conversation].live.insert(pending.interrupt);
                 }
                 if (!pending.conversation.empty()) {
                     observations_.submitted(
@@ -83,7 +83,15 @@ namespace ai::openai::codex::frontend {
             } else if (type == Kind::Notification || type == Kind::Request) {
                 const auto& handlers = type == Kind::Request ? serverRequestHandlers_ : serverNotificationHandlers_;
                 const auto handler = handlers.find(*protocol::jsonRpcMethod(*payload));
-                if (handler != handlers.end()) {
+                if (type == Kind::Request && failedRefusals_) {
+                    try {
+                        if (!sendServerError(payload->at("id"), -32601, "Unattended server request refused", nullptr)) {
+                            ++*failedRefusals_;
+                        }
+                    } catch (...) {
+                        ++*failedRefusals_;
+                    }
+                } else if (handler != handlers.end()) {
                     try {
                         const auto dispatch = handler->second;
                         (*dispatch)(*payload);
@@ -156,9 +164,8 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::transferController(std::string targetConnectionId) {
-        return sendBridgeCommand({{"kind", "bridge.controller"},
-                                  {"action", "transfer"},
-                                  {"targetConnectionId", std::move(targetConnectionId)}});
+        return sendBridgeCommand(
+            {{"kind", "bridge.controller"}, {"action", "transfer"}, {"targetConnectionId", std::move(targetConnectionId)}});
     }
 
     const std::optional<std::string>& CodexBridge::connectionId() const noexcept {
@@ -222,10 +229,7 @@ namespace ai::openai::codex::frontend {
         return id.is_null() ? false : sendAppServerMessage({{"jsonrpc", "2.0"}, {"id", id}, {"result", result}});
     }
 
-    bool CodexBridge::sendServerError(const nlohmann::json& id,
-                                      int code,
-                                      std::string_view message,
-                                      nlohmann::json data) {
+    bool CodexBridge::sendServerError(const nlohmann::json& id, int code, std::string_view message, nlohmann::json data) {
         return id.is_null() ? false : sendAppServerMessage(protocol::jsonRpcError(id, code, message, std::move(data)));
     }
 
@@ -264,18 +268,19 @@ namespace ai::openai::codex::frontend {
                 }
             }
         }
-        const auto grant = observations_.epoch_;
+        const auto grant = observations_.status_.generation;
         const bool sent = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});
         if (!sent && request) {
             if (auto failed = pending_.extract(*protocol::jsonRpcIdKey(message))) {
                 if (!observation && !failed.mapped().retired &&
                     failed.mapped().conversation == observations_.status().binding.conversation) {
-                    observations_.disposition();
+                    observations_.changed();
                 }
-                failed.mapped().complete(protocol::jsonRpcError(message.at("id"), -32020, "frontend bridge transport rejected request"));
+                failed.mapped().complete(
+                    protocol::jsonRpcError(message.at("id"), observation ? -32021 : -32020, "frontend bridge transport rejected request"));
             }
         } else if (sent && !observation) {
-            if (closing && grant == observations_.epoch_) {
+            if (closing && grant == observations_.status_.generation) {
                 observations_.invalidate("conversation closing");
             } else if (request && message.at("method") == "turn/interrupt") {
                 if (auto pending = pending_.find(*protocol::jsonRpcIdKey(message)); pending != pending_.end()) {
@@ -318,8 +323,8 @@ namespace ai::openai::codex::frontend {
             }
             const std::string role = stringMember("role");
             role_ = role == "controller" ? std::optional<protocol::Role>(protocol::Role::Controller)
-                                         : role == "observer" ? std::optional<protocol::Role>(protocol::Role::Observer)
-                                                              : std::nullopt;
+                    : role == "observer" ? std::optional<protocol::Role>(protocol::Role::Observer)
+                                         : std::nullopt;
         } else if (kind == "bridge.controller") {
             const auto controller = message.find("controllerConnectionId");
             controllerConnectionId_ =

@@ -6,8 +6,8 @@ add_library(
     frontend/CodexAgent.cpp
     frontend/CodexBridge.cpp
     frontend/CodexBridge.h
-    frontend/MqttSource.cpp
-    frontend/MqttSource.h
+    frontend/AutonomousController.cpp
+    frontend/AutonomousController.h
     frontend/Observations.cpp
     frontend/Observations.h
     frontend/client/ClientConnection.cpp

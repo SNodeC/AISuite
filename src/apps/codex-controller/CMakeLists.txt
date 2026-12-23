@@ -49,8 +49,3 @@ endif()
 install(TARGETS codex-controller RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
                                          COMPONENT aisuite
 )
-install(
-    PROGRAMS codex-mqtt-run
-    DESTINATION ${CMAKE_INSTALL_BINDIR}
-    COMPONENT aisuite
-)
