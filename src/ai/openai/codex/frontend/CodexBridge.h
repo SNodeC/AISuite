@@ -6,6 +6,7 @@
 #define AI_OPENAI_CODEX_FRONTEND_CODEXBRIDGE_H
 
 #include "ai/openai/codex/frontend/Observations.h"
+#include "ai/openai/codex/frontend/SendResult.h"
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
@@ -23,7 +24,7 @@ namespace ai::openai::codex::frontend {
 
     class CodexBridge {
     public:
-        using Sender = std::function<bool(const nlohmann::json&)>;
+        using Sender = std::function<SendResult(const nlohmann::json&)>;
         using RawHandler = std::function<void(protocol::AppServerDirection, const nlohmann::json&)>;
         using BridgeEventHandler = std::function<void(const nlohmann::json&)>;
 
@@ -150,7 +151,7 @@ namespace ai::openai::codex::frontend {
 
     private:
         enum class Disposition { NotSubmitted, Confirmed, Refused, Uncertain };
-        using PendingHandler = std::function<void(nlohmann::json, Disposition)>;
+        using PendingHandler = std::function<void(nlohmann::json, Disposition, SendResult)>;
         using EventDispatcher = std::function<void(nlohmann::json)>;
 
         using Handlers = std::unordered_map<std::string, std::shared_ptr<EventDispatcher>>;
@@ -179,7 +180,7 @@ namespace ai::openai::codex::frontend {
             std::uint64_t binding = 0;
             bool handedOff = false;
             bool retired = false; // Thread closed or archived while the caller still awaits a response
-            void complete(const nlohmann::json& message, Disposition disposition) const noexcept;
+            void complete(const nlohmann::json& message, Disposition disposition, SendResult result = SendResult::Accepted) const noexcept;
         };
 
         template <typename Operation>
@@ -187,7 +188,7 @@ namespace ai::openai::codex::frontend {
             return requestTyped(
                 Operation::method,
                 std::move(params),
-                [handler = std::move(handler)](nlohmann::json message, Disposition) {
+                [handler = std::move(handler)](nlohmann::json message, Disposition, SendResult) {
                     if (handler) {
                         typename Operation::Response response(std::move(message));
                         handler(response);
@@ -201,7 +202,7 @@ namespace ai::openai::codex::frontend {
         bool sendServerResponse(const nlohmann::json& id, const nlohmann::json& result);
         bool sendServerError(const nlohmann::json& id, int code, std::string_view message, nlohmann::json data);
         bool sendAppServerMessage(const nlohmann::json& message);
-        bool sendBridgeCommand(nlohmann::json command);
+        SendResult sendBridgeCommand(nlohmann::json command);
         void updateBridgeState(const nlohmann::json& message);
         void failPending(std::string_view reason, int code) noexcept;
 

@@ -62,8 +62,7 @@ namespace ai::openai::codex::frontend::client {
         : public web::websocket::client::SubProtocol
         , public TransportEndpoint {
     public:
-        WebSocketSubProtocol(web::websocket::SubProtocolContext* context,
-                             std::shared_ptr<WebSocketBinding> binding)
+        WebSocketSubProtocol(web::websocket::SubProtocolContext* context, std::shared_ptr<WebSocketBinding> binding)
             : web::websocket::client::SubProtocol(context, "codex", 0, 3)
             , binding_(std::move(binding)) {
         }
@@ -72,21 +71,27 @@ namespace ai::openai::codex::frontend::client {
             detach("bridge WebSocket subprotocol destroyed");
         }
 
-        bool send(const nlohmann::json& message) override {
-            bool accepted = false;
+        SendResult send(const nlohmann::json& message) override {
+            auto result = SendResult::Unavailable;
             if (!closing_ && binding_->active_ == this) {
                 try {
                     const std::string serialized = message.dump();
                     core::socket::stream::SocketConnection* const socket = getSocketConnection();
-                    if (socket != nullptr && serialized.size() <= binding_->maximumFrameBytes_) {
+                    if (serialized.size() > binding_->maximumFrameBytes_) {
+                        result = SendResult::Refused;
+                    } else if (socket != nullptr) {
                         const std::size_t queued = socket->getTotalQueued();
                         sendMessage(serialized);
-                        accepted = socket->getTotalQueued() != queued;
+                        if (socket->getTotalQueued() != queued) {
+                            result = SendResult::Accepted;
+                        }
                     }
-                } catch (...) {
+                } catch (const nlohmann::json::exception&) {
+                    result = SendResult::Refused;
                 }
             }
-            return accepted;
+
+            return result;
         }
 
         void close(std::string_view reason) noexcept override {
@@ -206,8 +211,7 @@ namespace ai::openai::codex::frontend::client {
 
     namespace {
 
-        class WebSocketClientSubProtocolFactory final
-            : public web::websocket::SubProtocolFactory<web::websocket::client::SubProtocol> {
+        class WebSocketClientSubProtocolFactory final : public web::websocket::SubProtocolFactory<web::websocket::client::SubProtocol> {
         public:
             WebSocketClientSubProtocolFactory()
                 : web::websocket::SubProtocolFactory<web::websocket::client::SubProtocol>("codex") {
@@ -215,11 +219,9 @@ namespace ai::openai::codex::frontend::client {
 
         private:
             web::websocket::client::SubProtocol* create(web::websocket::SubProtocolContext* context) override {
-                core::socket::stream::SocketConnection* const connection =
-                    context == nullptr ? nullptr : context->getSocketConnection();
-                auto* httpContext = connection == nullptr
-                    ? nullptr
-                    : dynamic_cast<WebSocketHttpSocketContext*>(connection->getSocketContext());
+                core::socket::stream::SocketConnection* const connection = context == nullptr ? nullptr : context->getSocketConnection();
+                auto* httpContext =
+                    connection == nullptr ? nullptr : dynamic_cast<WebSocketHttpSocketContext*>(connection->getSocketContext());
                 if (httpContext == nullptr || httpContext->getSocketConnection() != connection) {
                     return nullptr;
                 }
@@ -243,8 +245,7 @@ namespace ai::openai::codex::frontend::client {
         shutdown();
     }
 
-    void WebSocketBinding::beginUpgrade(const std::shared_ptr<web::http::client::MasterRequest>& request,
-                                        std::string endpoint) {
+    void WebSocketBinding::beginUpgrade(const std::shared_ptr<web::http::client::MasterRequest>& request, std::string endpoint) {
         upgradeCommitted_ = false;
         request->set("Sec-WebSocket-Protocol", "codex");
         request->upgrade(
@@ -256,8 +257,8 @@ namespace ai::openai::codex::frontend::client {
                 }
             },
             [this](const auto&, const auto& response, bool success) {
-                upgradeCommitted_ = success && response->get("upgrade") == "websocket" &&
-                    response->get("sec-websocket-protocol") == "codex";
+                upgradeCommitted_ =
+                    success && response->get("upgrade") == "websocket" && response->get("sec-websocket-protocol") == "codex";
                 if (!upgradeCommitted_) {
                     std::clog << "codex-frontend: WebSocket upgrade rejected\n";
                 }
@@ -267,8 +268,7 @@ namespace ai::openai::codex::frontend::client {
             });
     }
 
-    void WebSocketBinding::httpDisconnected(
-        const std::shared_ptr<web::http::client::MasterRequest>& request) noexcept {
+    void WebSocketBinding::httpDisconnected(const std::shared_ptr<web::http::client::MasterRequest>& request) noexcept {
         static_cast<void>(request);
         if (!std::exchange(upgradeCommitted_, false) && active_ == nullptr) {
             std::clog << "codex-frontend: HTTP transport disconnected before WebSocket activation\n";
@@ -296,8 +296,7 @@ namespace ai::openai::codex::frontend::client {
         , binding_(std::move(binding)) {
     }
 
-    core::socket::stream::SocketContext*
-    WebSocketHttpSocketContextFactory::create(core::socket::stream::SocketConnection* connection) {
+    core::socket::stream::SocketContext* WebSocketHttpSocketContextFactory::create(core::socket::stream::SocketConnection* connection) {
         const auto* config = configInstance_.getSubCommand<web::http::client::ConfigHTTP>();
         return new WebSocketHttpSocketContext(connection,
                                               onHttpConnected_,

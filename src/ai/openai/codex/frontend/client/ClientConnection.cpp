@@ -14,7 +14,9 @@ namespace ai::openai::codex::frontend::client {
     ClientConnection::ClientConnection(frontend::CodexBridge& sdk, ClientConnectionCallbacks callbacks)
         : sdk_(sdk)
         , callbacks_(std::move(callbacks)) {
-        sdk_.setSender([this](nlohmann::json message) { return send(std::move(message)); });
+        sdk_.setSender([this](const nlohmann::json& message) {
+            return online_ && !shuttingDown_ ? endpoint_->send(message) : SendResult::Unavailable;
+        });
     }
 
     ClientConnection::~ClientConnection() {
@@ -107,17 +109,6 @@ namespace ai::openai::codex::frontend::client {
 
     bool ClientConnection::attached() const noexcept {
         return endpoint_ != nullptr;
-    }
-
-    bool ClientConnection::send(nlohmann::json message) noexcept {
-        if (!online_ || shuttingDown_ || endpoint_ == nullptr) {
-            return false;
-        }
-        try {
-            return endpoint_->send(message);
-        } catch (...) {
-            return false;
-        }
     }
 
     void ClientConnection::reportFailure(std::string reason) noexcept {

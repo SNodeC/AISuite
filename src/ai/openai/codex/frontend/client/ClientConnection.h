@@ -5,11 +5,12 @@
 #ifndef AI_OPENAI_CODEX_FRONTEND_CLIENT_CLIENTCONNECTION_H
 #define AI_OPENAI_CODEX_FRONTEND_CLIENT_CLIENTCONNECTION_H
 
+#include "ai/openai/codex/frontend/SendResult.h"
+
 #include <functional>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <string_view>
-
-#include <nlohmann/json_fwd.hpp>
 
 namespace ai::openai::codex::frontend {
     class CodexBridge;
@@ -20,7 +21,7 @@ namespace ai::openai::codex::frontend::client {
     class TransportEndpoint {
     public:
         virtual ~TransportEndpoint() = default;
-        virtual bool send(const nlohmann::json& message) = 0;
+        virtual SendResult send(const nlohmann::json& message) = 0;
         virtual void close(std::string_view reason) noexcept = 0;
     };
 
@@ -50,7 +51,6 @@ namespace ai::openai::codex::frontend::client {
         bool online() const noexcept;
 
     private:
-        bool send(nlohmann::json message) noexcept;
         void reportFailure(std::string reason) noexcept;
 
         frontend::CodexBridge& sdk_;

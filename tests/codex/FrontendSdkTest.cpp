@@ -9,6 +9,7 @@
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
+#include <core/SNodeC.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -21,13 +22,18 @@
 
 namespace {
     namespace codex = ai::openai::codex;
+    using codex::frontend::SendResult;
 
     class Endpoint final : public codex::frontend::client::TransportEndpoint {
     public:
-        bool send(const nlohmann::json& message) override {
+        SendResult send(const nlohmann::json& message) override {
             tests::codex::traceCommunication("FrontendSdk", "transport-endpoint", "client-to-bridge", "send", message);
             sent.push_back(message);
-            return acceptWrites;
+            if (throwAfterWrite) {
+                throw std::runtime_error("lost after handoff");
+            }
+
+            return SendResult::Accepted;
         }
 
         void close(std::string_view reason) noexcept override {
@@ -39,7 +45,7 @@ namespace {
         std::vector<nlohmann::json> sent;
         std::string closeReason;
         std::size_t closeCount = 0;
-        bool acceptWrites = true;
+        bool throwAfterWrite = false;
     };
 
     struct Diagnostic {
@@ -62,12 +68,13 @@ namespace {
     };
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     namespace clientRequests = ai::openai::codex::generated::client_requests;
     namespace v2 = ai::openai::codex::generated::v2;
     namespace frontend = ai::openai::codex::frontend;
     namespace client = frontend::client;
 
+    core::SNodeC::init(argc, argv);
     tests::codex::TestHarness test;
     std::size_t connected = 0;
     std::size_t disconnected = 0;
@@ -211,9 +218,20 @@ int main() {
     test.expect(disconnected == 1, "duplicate detach does not repeat the disconnect callback");
     test.expect(failures == 0 && endpoint.closeCount == 0, "normal detach is not misclassified as failure or local close");
 
+    endpoint.throwAfterWrite = true;
+    test.expect(connection.attach(endpoint), "reattach before ambiguous creation");
+    connection.connected(endpoint);
+    connection.receive(endpoint, {{"kind", "bridge.connection"}, {"event", "opened"}, {"connectionId", "next"}, {"role", "controller"}});
+    connection.receive(endpoint, {{"kind", "bridge.provider"}, {"state", "ready"}, {"providerGeneration", 1}});
+    sdk.observations().enable({.conversation = "new", .workspace = "/workspace"}, {});
+    connection.detach(endpoint, "lost after handoff");
+    core::SNodeC::tick();
+    test.expect(sdk.observations().status().creationUnresolved && !sdk.observations().status().recoverable(),
+                "a throwing endpoint cannot establish that creation was never submitted");
+
     using Json = nlohmann::json;
     frontend::CodexBridge callbacks([](const Json&) {
-        return true;
+        return SendResult::Accepted;
     });
     std::vector<int> calls;
     callbacks.onBridgeEvent([&, n = 0](const Json&) mutable {
@@ -260,7 +278,7 @@ int main() {
     std::vector<Json> replies;
     callbacks.setSender([&](const Json& envelope) {
         replies.push_back(envelope.at("payload"));
-        return true;
+        return SendResult::Accepted;
     });
     callbacks.onCommandExecutionRequestApproval([&, n = 0](auto&) mutable {
         calls.push_back(++n);
@@ -298,7 +316,7 @@ int main() {
             callbacks.setSender({});
         }
         sent = n;
-        return true;
+        return SendResult::Accepted;
     });
     test.expect(callbacks.claimController() && callbacks.releaseController() && !callbacks.claimController() && sent == 2,
                 "a transport registration survives through its own removal");
@@ -307,7 +325,7 @@ int main() {
     test.expect(completions == 1, "successful response is no longer pending at teardown");
 
     frontend::CodexBridge collision([](const Json&) {
-        return true;
+        return SendResult::Accepted;
     });
     collision.receive({{"kind", "bridge.connection"}, {"event", "opened"}, {"connectionId", "a"}, {"role", "controller"}});
     collision.receive({{"kind", "bridge.provider"}, {"state", "ready"}, {"providerGeneration", 1}});
@@ -325,7 +343,7 @@ int main() {
     collision.receive(answer);
     collision.receive(answer);
     test.expect(outcomes == 1, "typed call is completed only once");
-    collision.setSender([](const Json&) -> bool {
+    collision.setSender([](const Json&) -> SendResult {
         throw std::runtime_error("transport");
     });
     bool threw = false;
@@ -340,5 +358,7 @@ int main() {
     test.expect(threw && outcomes == 2, "sender exception propagates after exactly one terminal callback");
 
     connection.shutdown();
+    core::SNodeC::free();
+
     return test.result();
 }

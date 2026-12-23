@@ -12,6 +12,7 @@ namespace {
     using namespace std::chrono_literals;
     namespace codex = ai::openai::codex;
     namespace protocol = codex::protocol;
+    using codex::frontend::SendResult;
     using Json = nlohmann::json;
 
     ObservationClock::time_point instant{100s};
@@ -48,7 +49,7 @@ namespace {
                                                  requests.push_back(frame.at("payload"));
                                              }
 
-                                             return writable;
+                                             return writable ? SendResult::Accepted : SendResult::Refused;
                                          },
                                          clockNow};
         codex::frontend::Observations& events = sdk.observations();
@@ -101,20 +102,30 @@ namespace {
 
     void dispositions(Harness& test) {
         for (const std::string phase : {"read", "context", "turn", "new"}) {
-            for (const std::string scenario :
-                 {"reply first", "loss first", "suspend before", "suspend after", "disabled", "local", "provider", "controller first"}) {
+            for (const std::string scenario : {"reply first",
+                                               "loss first",
+                                               "suspend before",
+                                               "suspend after",
+                                               "disabled",
+                                               "unavailable",
+                                               "refused",
+                                               "provider",
+                                               "controller first"}) {
                 codex::frontend::AutonomousController owner;
                 auto& sdk = owner.bridge();
                 auto& events = sdk.observations();
                 const auto& status = events.status();
                 std::vector<Json> requests;
-                bool writable = true;
+                const auto local = scenario == "unavailable" ? SendResult::Unavailable
+                                   : scenario == "refused"   ? SendResult::Refused
+                                                             : SendResult::Accepted;
+                auto result = SendResult::Accepted;
                 sdk.setSender([&](const Json& frame) {
                     if (frame.at("kind") == "appserver") {
                         requests.push_back(frame.at("payload"));
                     }
 
-                    return writable;
+                    return result;
                 });
                 const bool create = phase == "new";
                 const bool submit = phase == "turn" || phase == "context";
@@ -128,16 +139,16 @@ namespace {
                 const auto idle = [&] {
                     reply({{"id", requests.back()["id"]}, {"result", {{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}}}});
                 };
-                writable = submit || scenario != "local";
+                result = submit ? SendResult::Accepted : local;
                 authorize(sdk);
                 if (submit) {
                     idle();
                     events.submit({1, 1, 0, ObservationClock::now(), "{}"});
                     tick();
-                    writable = scenario != "local";
+                    result = local;
                     idle();
                 }
-                writable = true;
+                result = SendResult::Accepted;
                 const auto id = requests.back()["id"];
                 const auto count = requests.size();
                 if (scenario == "suspend before") {
@@ -164,22 +175,25 @@ namespace {
                 }
                 sdk.receive(protocol::controllerEvent("me", 7));
                 sdk.receive(protocol::providerEvent("disconnected", 1, 8));
-                const bool permanent = scenario == "local" || scenario == "provider";
+                const bool permanent = scenario == "refused" || scenario == "provider";
+                const bool uncertain = !permanent && scenario != "unavailable";
                 const bool manual = scenario.starts_with("suspend");
-                const bool recover = !create && !permanent && scenario != "disabled";
+                const bool recover = (!create || scenario == "unavailable") && !permanent && scenario != "disabled";
                 const auto note = phase + " " + scenario;
-                test.expect(requests.size() == count + (recover && !manual) && status.creationUnresolved == (create && !permanent), note);
+                test.expect(requests.size() == count + (recover && !manual) && status.creationUnresolved == (create && uncertain), note);
                 if (manual || scenario == "disabled") {
                     events.resume();
                 }
                 if (recover) {
-                    test.expect(requests.size() == count + 1 && requests.back()["method"] == "thread/read", note + " exact read");
+                    test.expect(requests.size() == count + 1 && requests.back()["method"] == (create ? "thread/start" : "thread/read"),
+                                note + " exact recovery");
                     reply({{"id", id}, {"result", {{"turn", {{"id", "stale"}}}}}});
                     idle();
                 }
                 test.expect(owner.ready() == recover && status.refused == (permanent && submit) &&
-                                status.uncertainOperations == !permanent && status.uncertain == (!permanent && submit) &&
-                                status.started == 0 && status.inserted == 0 && balanced(status),
+                                status.discarded == (scenario == "unavailable" && submit) && status.uncertainOperations == uncertain &&
+                                status.uncertain == (uncertain && submit) && status.started == 0 && status.inserted == 0 &&
+                                balanced(status),
                             note + " no replay");
                 owner.stop();
                 tick();
@@ -615,14 +629,14 @@ namespace {
             p.events.disable();
             p.result(Json::object(), frame.at("payload").at("id"));
 
-            return true;
+            return SendResult::Accepted;
         });
         p.sdk.turnInterrupt(codex::generated::v2::TurnInterruptParams(Json{{"threadId", "alpha"}, {"turnId", "unseen"}}), {});
         test.expect(!p.status.active(), "inline retirement during interrupt handoff");
         p.sdk.setSender([&](const Json& frame) {
             p.requests.push_back(frame.at("payload"));
 
-            return true;
+            return SendResult::Accepted;
         });
         p.ready();
         p.events.submit(sample());
@@ -660,7 +674,7 @@ int main(int argc, char** argv) {
             requests.push_back(envelope.at("payload"));
         }
 
-        return writable;
+        return writable ? SendResult::Accepted : SendResult::Refused;
     };
     codex::frontend::CodexBridge sdk(send, clockNow);
     auto& events = sdk.observations();
@@ -935,7 +949,7 @@ int main(int argc, char** argv) {
         writable = false;
         frontend.receive(request);
         writable = true;
-        frontend.setSender([](const Json&) -> bool {
+        frontend.setSender([](const Json&) -> SendResult {
             throw std::runtime_error("transport lost");
         });
         frontend.receive(request);

@@ -7,9 +7,9 @@
 #include "core/socket/stream/SocketContext.h"
 
 #include <array>
-#include <exception>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <utility>
 
 namespace core::socket::stream {
@@ -35,19 +35,24 @@ namespace ai::openai::codex::frontend::client {
         detachFromClient("bridge stream context destroyed");
     }
 
-    bool StreamSocketContext::send(const nlohmann::json& message) {
-        bool accepted = false;
+    SendResult StreamSocketContext::send(const nlohmann::json& message) {
+        auto result = SendResult::Unavailable;
         if (!disconnecting_ && getSocketConnection() != nullptr) {
             try {
                 const std::string frame = protocol::JsonLineFramer::encode(message, maximumFrameBytes_);
                 const std::size_t queued = getTotalQueued();
                 sendToPeer(frame);
-                accepted = getTotalQueued() - queued == frame.size();
-            } catch (const std::exception& exception) {
-                std::clog << "codex-frontend: stream send failed reason=" << exception.what() << '\n';
+                if (getTotalQueued() - queued == frame.size()) {
+                    result = SendResult::Accepted;
+                }
+            } catch (const nlohmann::json::exception&) {
+                result = SendResult::Refused;
+            } catch (const std::length_error&) {
+                result = SendResult::Refused;
             }
         }
-        return accepted;
+
+        return result;
     }
 
     void StreamSocketContext::close(std::string_view reason) noexcept {
@@ -88,7 +93,9 @@ namespace ai::openai::codex::frontend::client {
                     connection_.receive(*this, std::move(message));
                 }
             },
-            [this](std::string reason) { connection_.failed(*this, std::move(reason)); });
+            [this](std::string reason) {
+                connection_.failed(*this, std::move(reason));
+            });
         if (!accepted) {
             close("invalid or oversized bridge JSONL frame");
         }

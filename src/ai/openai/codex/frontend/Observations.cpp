@@ -214,7 +214,7 @@ namespace ai::openai::codex::frontend {
         } else if (!status_.binding.valid() || !std::ranges::all_of(labels_ | std::views::values, valid)) {
             invalidate("invalid observation binding");
         } else if (!authorized()) {
-            invalidate("ready provider and controller required");
+            invalidate();
         } else if (pending_ == Pending::None) {
             begin();
         } else {
@@ -234,7 +234,8 @@ namespace ai::openai::codex::frontend {
                 sdk_.requestTyped(
                     Operation::method,
                     std::make_optional(std::move(params)),
-                    [this, epoch = status_.generation, callback = std::move(callback)](Json message, Disposition disposition) {
+                    [this, epoch = status_.generation, callback = std::move(callback)](
+                        Json message, Disposition disposition, SendResult result) {
                         constexpr bool creation = std::is_same_v<Operation, ThreadStart>;
                         constexpr bool submission = std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems>;
                         const auto pending = std::exchange(pending_, Pending::None);
@@ -247,7 +248,8 @@ namespace ai::openai::codex::frontend {
                         // Settlement belongs to the operation, permission to act to the binding.
                         status_.uncertainOperations += lost;
                         status_.uncertain += submission && lost;
-                        status_.refused += submission && !confirmed && !lost;
+                        status_.discarded += submission && result == SendResult::Unavailable;
+                        status_.refused += submission && (disposition == Disposition::Refused || result == SendResult::Refused);
                         status_.inserted += std::is_same_v<Operation, ThreadInjectItems> && confirmed;
                         if constexpr (creation) {
                             const auto id = confirmed ? response.thread().id().value_or("") : "";
@@ -265,9 +267,9 @@ namespace ai::openai::codex::frontend {
                         }
 
                         if ((current || (creation && pending == Pending::Creation)) && !confirmed) {
-                            invalidate(lost                                       ? ""
-                                       : disposition == Disposition::NotSubmitted ? "local transport refused request"
-                                                                                  : std::string(Operation::method) + " refused");
+                            invalidate(result == SendResult::Refused         ? "local transport refused request"
+                                       : disposition == Disposition::Refused ? std::string(Operation::method) + " refused"
+                                                                             : "");
                         } else if (creation && status_.binding.conversation == "new" && status_.creationUnresolved) {
                             invalidate();
                         } else if (status_.state == "draining" && authorized()) {

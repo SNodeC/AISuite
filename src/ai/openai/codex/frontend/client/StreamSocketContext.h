@@ -29,7 +29,7 @@ namespace ai::openai::codex::frontend::client {
                             std::size_t maximumFrameBytes);
         ~StreamSocketContext() override;
 
-        bool send(const nlohmann::json& message) override;
+        SendResult send(const nlohmann::json& message) override;
         void close(std::string_view reason) noexcept override;
 
     private:

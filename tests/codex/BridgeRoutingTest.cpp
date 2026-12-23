@@ -96,7 +96,7 @@ namespace {
         Json queued;
         codex::frontend::CodexBridge sdk([&](const Json& message) {
             queued = message;
-            return true;
+            return ai::openai::codex::frontend::SendResult::Accepted;
         });
         sdk.receive(codex::protocol::connectionEvent("opened", connection, codex::protocol::Role::Controller, 1));
         sdk.receive(codex::protocol::providerEvent("ready", 1, 2));

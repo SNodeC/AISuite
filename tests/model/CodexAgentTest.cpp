@@ -18,7 +18,7 @@ int main() {
     std::vector<Json> sent;
     ai::openai::codex::frontend::CodexAgent agent([&](const Json& message) {
         sent.push_back(message);
-        return true;
+        return ai::openai::codex::frontend::SendResult::Accepted;
     });
     auto& backend = agent.backend();
     backend.receive({{"kind", "bridge.connection"}, {"event", "opened"}, {"connectionId", "ui"}, {"role", "controller"}, {"seq", 1}});

@@ -18,6 +18,9 @@ int main() {
             failed = true;
         });
     ai::openai::codex::frontend::AutonomousController controller;
+    controller.bridge().setSender([](const nlohmann::json&) {
+        return ai::openai::codex::frontend::SendResult::Unavailable;
+    });
     auto& observations = controller.bridge().observations();
     const ai::agent::ObservationBinding binding{.conversation = "example"};
     const ai::agent::Observation offer{7, 1, 42, ai::agent::ObservationClock::now(), "{}"};

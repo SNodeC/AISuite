@@ -154,10 +154,10 @@ namespace ai::openai::codex::frontend {
         failPending(reason, -32020);
     }
 
-    void CodexBridge::Pending::complete(const nlohmann::json& message, Disposition disposition) const noexcept {
+    void CodexBridge::Pending::complete(const nlohmann::json& message, Disposition disposition, SendResult result) const noexcept {
         try {
             if (handler) {
-                handler(message, disposition);
+                handler(message, disposition, result);
             }
         } catch (...) {
             std::clog << "codex-frontend: response callback failed\n";
@@ -173,16 +173,17 @@ namespace ai::openai::codex::frontend {
     }
 
     bool CodexBridge::claimController() {
-        return sendBridgeCommand({{"kind", "bridge.controller"}, {"action", "claim"}});
+        return sendBridgeCommand({{"kind", "bridge.controller"}, {"action", "claim"}}) == SendResult::Accepted;
     }
 
     bool CodexBridge::releaseController() {
-        return sendBridgeCommand({{"kind", "bridge.controller"}, {"action", "release"}});
+        return sendBridgeCommand({{"kind", "bridge.controller"}, {"action", "release"}}) == SendResult::Accepted;
     }
 
     bool CodexBridge::transferController(std::string targetConnectionId) {
         return sendBridgeCommand(
-            {{"kind", "bridge.controller"}, {"action", "transfer"}, {"targetConnectionId", std::move(targetConnectionId)}});
+                   {{"kind", "bridge.controller"}, {"action", "transfer"}, {"targetConnectionId", std::move(targetConnectionId)}}) ==
+               SendResult::Accepted;
     }
 
     const std::optional<std::string>& CodexBridge::connectionId() const noexcept {
@@ -223,7 +224,8 @@ namespace ai::openai::codex::frontend {
                                                     connectionId_ ? -32002 : -32021,
                                                     connectionId_ ? "app-server provider is not ready"
                                                                   : "frontend bridge connection is not established"),
-                             Disposition::NotSubmitted);
+                             Disposition::NotSubmitted,
+                             SendResult::Unavailable);
         } else {
             nlohmann::json message{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}};
             if (params) {
@@ -288,7 +290,8 @@ namespace ai::openai::codex::frontend {
             }
         }
         const auto grant = observations_.status_.generation;
-        const bool sent = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});
+        const auto result = sendBridgeCommand({{"kind", "appserver"}, {"payload", message}});
+        const bool sent = result == SendResult::Accepted;
         if (!sent && request) {
             if (auto failed = pending_.extract(*protocol::jsonRpcIdKey(message))) {
                 if (!observation && !failed.mapped().retired &&
@@ -297,7 +300,8 @@ namespace ai::openai::codex::frontend {
                 }
                 failed.mapped().complete(
                     protocol::jsonRpcError(message.at("id"), observation ? -32021 : -32020, "frontend bridge transport rejected request"),
-                    Disposition::NotSubmitted);
+                    Disposition::NotSubmitted,
+                    result);
             }
         } else if (sent && !observation) {
             if (closing && grant == observations_.status_.generation) {
@@ -318,16 +322,19 @@ namespace ai::openai::codex::frontend {
         return sent;
     }
 
-    bool CodexBridge::sendBridgeCommand(nlohmann::json command) {
+    SendResult CodexBridge::sendBridgeCommand(nlohmann::json command) {
         const auto sender = sender_;
-        bool sent = false;
+        auto result = SendResult::Unavailable;
         try {
-            sent = connectionId_ && sender && (*sender)(command);
+            if (connectionId_ && sender) {
+                result = (*sender)(command);
+            }
         } catch (...) {
             transportDisconnected("frontend sender failed, delivery unknown");
             throw;
         }
-        return sent;
+
+        return result;
     }
 
     void CodexBridge::updateBridgeState(const nlohmann::json& message) {
