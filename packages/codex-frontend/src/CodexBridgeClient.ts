@@ -374,9 +374,10 @@ export class CodexBridgeClient {
                 ? message.controllerConnectionId
                 : undefined;
             if (this.connectionIdentity !== undefined) {
+                const ids = message.autonomousConnectionIds;
                 this.currentRole = this.controllerIdentity === this.connectionIdentity
                     ? "controller"
-                    : "observer";
+                    : Array.isArray(ids) && ids.includes(this.connectionIdentity) ? "autonomous" : "observer";
             }
             return;
         }

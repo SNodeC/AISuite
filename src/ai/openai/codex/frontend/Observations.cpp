@@ -110,7 +110,7 @@ namespace ai::openai::codex::frontend {
     }
 
     bool Observations::authorized() const {
-        return status_.active() && sdk_.connectionId() && sdk_.isController() && sdk_.providerReady() &&
+        return status_.active() && sdk_.connectionId() && sdk_.hasObservationControl() && sdk_.providerReady() &&
                sdk_.providerGeneration() == generation_;
     }
 

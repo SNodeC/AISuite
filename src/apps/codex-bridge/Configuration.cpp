@@ -71,11 +71,15 @@ namespace apps::codex_bridge {
                                                                     CLI::PositiveNumber),
                                                           true);
         firstFrontendController_ = setConfigurable(addFlag("--bridge-first-frontend-controller{true}",
-                                                           "Assign control to the first frontend connection",
+                                                           "Assign the first frontend control in exclusive mode",
                                                            "BOOL",
                                                            "true",
                                                            CLI::IsMember({"true", "false"})),
                                                    true);
+        sharedControl_ =
+            setConfigurable(addFlag("--bridge-shared-control",
+                                    "Require explicit claims for one interactive controller and one autonomous controller per thread"),
+                            true);
         observerReads_ = setConfigurable(addFlag("--bridge-observer-reads{true}",
                                                  "Allow observers to submit explicitly classified read-only requests",
                                                  "BOOL",
@@ -116,7 +120,9 @@ namespace apps::codex_bridge {
     }
 
     ai::openai::codex::bridge::CodexBridgeOptions Configuration::bridgeOptions() const {
-        return {.firstFrontendBecomesController = firstFrontendController_->as<bool>(), .observersMayRead = observerReads_->as<bool>()};
+        return {.firstFrontendBecomesController = firstFrontendController_->as<bool>(),
+                .observersMayRead = observerReads_->as<bool>(),
+                .sharedControl = sharedControl_->as<bool>()};
     }
 
     AppServerTransport Configuration::appServerTransport() const {

@@ -11,22 +11,30 @@ namespace ai::openai::codex::frontend {
             const auto kind = event.value("kind", "");
             auto& observations = sdk_.observations();
             const auto& status = observations.status();
-            if (kind == "bridge.connection" || sdk_.isController() || sdk_.controllerConnectionId() ||
-                event.value("code", "") == "controller-claim-rejected") {
+            const bool shared = event.contains("autonomousConnectionIds");
+            if (kind == "bridge.connection" || sdk_.hasObservationControl() || event.value("code", "") == "controller-claim-rejected") {
                 claiming_ = false;
             }
 
-            if (sdk_.providerReady() && sdk_.isController() && !status.active() && !binding_.conversation.empty() &&
-                observations.recoverable_ && !status.creationUnresolved && (kind == "bridge.provider" || kind == "bridge.controller")) {
+            if (!binding_.conversation.empty() && observations.recoverable_ && !status.creationUnresolved &&
+                (kind == "bridge.provider" || kind == "bridge.controller")) {
                 if (!status.binding.conversation.empty() && status.binding.conversation != "new") {
                     binding_.conversation = status.binding.conversation;
                     instructions_.clear();
                 }
-                observations.enable(binding_, observations.labels_, instructions_);
-            } else if (kind == "bridge.controller" && !claiming_ && !sdk_.controllerConnectionId() && !binding_.conversation.empty()) {
-                claiming_ = true;
-                if (!sdk_.claimController()) {
-                    claiming_ = false;
+
+                if (sdk_.providerReady() && sdk_.hasObservationControl() && !status.active()) {
+                    observations.enable(binding_, observations.labels_, instructions_);
+                } else if (kind == "bridge.controller" && !claiming_ && !sdk_.hasObservationControl() &&
+                           (shared || !sdk_.controllerConnectionId())) {
+                    claiming_ = true;
+                    const bool sent =
+                        shared ? sdk_.sendBridgeCommand(
+                                     {{"kind", "bridge.controller"}, {"action", "claimAutonomous"}, {"threadId", binding_.conversation}})
+                               : sdk_.claimController();
+                    if (!sent) {
+                        claiming_ = false;
+                    }
                 }
             }
         });
@@ -65,7 +73,7 @@ namespace ai::openai::codex::frontend {
         if (!binding_.conversation.empty()) {
             binding_.conversation.clear();
             sdk_.observations().disable();
-            if (sdk_.isController()) {
+            if (sdk_.hasObservationControl()) {
                 try {
                     sdk_.releaseController();
                 } catch (...) {

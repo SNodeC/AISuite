@@ -32,12 +32,12 @@ namespace ai::openai::codex::bridge {
             return {};
         }
         const std::string id = "frontend-" + std::to_string(nextConnectionNumber_++);
-        const bool becomesController = options_.firstFrontendBecomesController && !controller_.has_value();
-        frontends_.emplace(id, FrontendRecord{&frontend, becomesController ? protocol::Role::Controller : protocol::Role::Observer});
-        if (becomesController) {
+        frontends_.emplace(id, FrontendRecord{&frontend, {}});
+        if (!options_.sharedControl && options_.firstFrontendBecomesController && !controller_) {
             controller_ = id;
         }
-        sendTo(id, protocol::connectionEvent("opened", id, frontends_.at(id).role, nextSequence()));
+
+        sendTo(id, protocol::connectionEvent("opened", id, role(id), nextSequence()));
         const std::string_view providerState =
             appServerReady_ ? "ready"
                             : appServer_ != nullptr && appServer_->isConnected()
@@ -61,6 +61,8 @@ namespace ai::openai::codex::bridge {
             if (controller_ == id) {
                 controller_.reset();
                 failFrontendServerRequests(id, "frontend disconnected before responding");
+                broadcastController();
+            } else if (!removed.mapped().autonomousThread.empty()) {
                 broadcastController();
             }
         }
@@ -112,9 +114,26 @@ namespace ai::openai::codex::bridge {
                     frontendRequestKeys_.erase(request.frontendKey);
                     const auto frontend = frontends_.find(request.connectionId);
                     if (frontend != frontends_.end()) {
-                        auto envelope = protocol::appServerEnvelope(request.connectionId, frontend->second.role, nextSequence(), message);
+                        bool revoked = false;
+                        if (request.createsThread && !message.contains("error")) {
+                            const nlohmann::json::json_pointer path("/result/thread/id");
+                            const auto thread = message.contains(path) && message.at(path).is_string() ? message.at(path).get<std::string>()
+                                                                                                       : std::string{};
+                            if (thread.empty() || thread == "new" || assigned(thread)) {
+                                frontend->second.autonomousThread.clear();
+                                revoked = true;
+                            } else {
+                                frontend->second.autonomousThread = thread;
+                            }
+                        }
+
+                        auto envelope =
+                            protocol::appServerEnvelope(request.connectionId, role(request.connectionId), nextSequence(), message);
                         envelope["payload"]["id"] = request.frontendId;
                         sendTo(request.connectionId, envelope);
+                        if (revoked) {
+                            broadcastController();
+                        }
                     }
                 } else {
                     emitDiagnostic("unmatched-appserver-response",
@@ -144,6 +163,8 @@ namespace ai::openai::codex::bridge {
                 } else if (controller_) {
                     appServerRequestOwners_.emplace(*id, ServerRequestOwner{ServerRequestOwnerKind::Frontend, *controller_, message["id"]});
                     sendTo(*controller_, protocol::appServerEnvelope(*controller_, protocol::Role::Controller, nextSequence(), message));
+                } else if (options_.sharedControl) {
+                    refuseServerRequest(message["id"], -32601, "Unattended server request refused");
                 } else {
                     refuseServerRequest(message["id"], -32010, "no handler or controller is available");
                     emitDiagnostic("appserver-request-without-handler",
@@ -181,7 +202,7 @@ namespace ai::openai::codex::bridge {
                 for (const std::string& connectionId : ids) {
                     const auto frontend = frontends_.find(connectionId);
                     if (generation == providerGeneration_ && frontend != frontends_.end()) {
-                        sendTo(connectionId, protocol::appServerEnvelope(connectionId, frontend->second.role, nextSequence(), message));
+                        sendTo(connectionId, protocol::appServerEnvelope(connectionId, role(connectionId), nextSequence(), message));
                     }
                 }
             } else {
@@ -311,7 +332,12 @@ namespace ai::openai::codex::bridge {
         }
 
         if (!mayForward(connectionId, *payload)) {
-            reject(connectionId, *payload, -32001, "observer is not allowed to send this app-server message");
+            reject(connectionId,
+                   *payload,
+                   -32001,
+                   frontends_.at(std::string(connectionId)).autonomousThread.empty()
+                       ? "observer is not allowed to send this app-server message"
+                       : "request exceeds autonomous control");
             return;
         }
         if (appServer_ == nullptr || !appServer_->isConnected() || !appServerReady_) {
@@ -333,9 +359,11 @@ namespace ai::openai::codex::bridge {
             nlohmann::json forwarded = *payload;
             const std::string upstreamId = nextFrontendRequestId(connectionId);
             const std::string upstreamKey = nlohmann::json(upstreamId).dump();
-            frontendRequestOwners_.emplace(
-                upstreamKey,
-                FrontendRequest{std::string(connectionId), (*payload)["id"], frontendKey});
+            frontendRequestOwners_.emplace(upstreamKey,
+                                           FrontendRequest{std::string(connectionId),
+                                                           (*payload)["id"],
+                                                           frontendKey,
+                                                           frontends_.at(std::string(connectionId)).autonomousThread == "new"});
             frontendRequestKeys_.emplace(frontendKey, upstreamKey);
             forwarded["id"] = upstreamId;
             if (!sendToAppServer(forwarded)) {
@@ -357,49 +385,102 @@ namespace ai::openai::codex::bridge {
             return it != message.end() && it->is_string() ? it->get<std::string>() : std::string{};
         };
         const auto action = field("action");
-        if (action == "claim") {
-            if (!controller_ || controller_ == connectionId) {
-                setController(std::string(connectionId));
+        const std::string id(connectionId);
+        auto& scope = frontends_.at(id).autonomousThread;
+        const auto target = field("targetConnectionId");
+        const auto thread = field("threadId");
+        const bool interactive = controller_ == id;
+        std::string error;
+
+        if (action == "claimAutonomous" && options_.sharedControl) {
+            if (interactive || !scope.empty() || thread.empty() || (thread != "new" && assigned(thread))) {
+                error = "autonomous control requires an observer and an available conversation";
             } else {
-                emitDiagnostic("controller-claim-rejected",
-                               "another frontend is already controller",
-                               connectionId,
-                               {{"controllerConnectionId", *controller_}});
+                scope = thread;
+            }
+        } else if (action == "claim") {
+            if (!scope.empty() || (controller_ && !interactive)) {
+                error = scope.empty() ? "another frontend is already controller" : "release autonomous control first";
+            } else {
+                controller_ = id;
+            }
+        } else if (action == "release" && !scope.empty()) {
+            if (scope == "new" && creating(id)) {
+                error = "wait for conversation creation before releasing control";
+            } else {
+                scope.clear();
             }
         } else if (action == "release" || action == "transfer") {
-            const auto target = field("targetConnectionId");
-            const auto rejection = "controller-" + action + "-rejected";
-            if (controller_ != connectionId) {
-                emitDiagnostic(rejection, "only the controller may hand over control", connectionId);
+            if (!interactive) {
+                error = "only the controller may hand over control";
             } else if (std::ranges::any_of(appServerRequestOwners_, [&](const auto& entry) {
-                           return entry.second.frontendConnectionId == connectionId;
+                           return entry.second.frontendConnectionId == id;
                        })) {
-                emitDiagnostic(rejection, "Please answer the pending app-server requests before handing over control.", connectionId);
+                error = "Please answer the pending app-server requests before handing over control.";
             } else if (action == "release") {
-                setController(std::nullopt);
-            } else if (frontends_.contains(target)) {
-                setController(target);
+                controller_.reset();
+            } else if (frontends_.contains(target) && frontends_.at(target).autonomousThread.empty()) {
+                controller_ = target;
             } else {
-                emitDiagnostic(rejection, "target frontend does not exist", connectionId, {{"targetConnectionId", target}});
+                error = frontends_.contains(target) ? "target holds autonomous control" : "target frontend does not exist";
             }
         } else {
-            emitDiagnostic("controller-command-invalid", "controller command requires claim, release, or transfer action", connectionId);
+            error = "unsupported controller command";
+        }
+
+        if (error.empty()) {
+            broadcastController();
+        } else if (action == "claim" || action == "claimAutonomous") {
+            emitDiagnostic("controller-claim-rejected",
+                           error,
+                           id,
+                           controller_ ? nlohmann::json{{"controllerConnectionId", *controller_}} : nlohmann::json::object());
+        } else if (action == "release" || action == "transfer") {
+            emitDiagnostic("controller-" + action + "-rejected", error, id, {{"targetConnectionId", target}});
+        } else {
+            emitDiagnostic("controller-command-invalid", error, id);
         }
     }
 
+    namespace {
+        bool observationOutput(const nlohmann::json& output, bool context) {
+            return output.size() == (context ? 4U : 3U) && output.contains("namespace") && output.at("namespace").is_string() &&
+                   output.contains("name") && output.at("name").is_string() && output.contains("output") &&
+                   output.at("output").is_string() &&
+                   (!context || (output.contains("type") && output.at("type") == "function_call_output"));
+        }
+    } // namespace
+
     bool CodexBridge::mayForward(std::string_view connectionId, const nlohmann::json& payload) const {
-        const auto frontend = frontends_.find(std::string(connectionId));
-        if (frontend == frontends_.end()) {
-            return false;
+        const auto& thread = frontends_.at(std::string(connectionId)).autonomousThread;
+        bool allowed = controller_ == connectionId;
+        if (!allowed && protocol::classifyJsonRpc(payload) == protocol::JsonRpcKind::Request) {
+            const auto& method = payload.at("method").get_ref<const std::string&>();
+            const auto params = payload.find("params");
+            if (thread.empty()) {
+                allowed = options_.observersMayRead && observerMethodIsReadOnly(method);
+            } else if (params != payload.end() && params->is_object()) {
+                const auto& p = *params;
+                if (thread == "new") {
+                    allowed = method == "thread/start" && p.contains("cwd") && p.at("cwd").is_string() &&
+                              p.size() == 1U + p.contains("developerInstructions") &&
+                              (!p.contains("developerInstructions") || p.at("developerInstructions").is_string()) &&
+                              !creating(connectionId);
+                } else if (p.contains("threadId") && p.at("threadId") == thread) {
+                    if (method == "thread/read" || method == "thread/resume") {
+                        allowed = p.size() == 1;
+                    } else if (method == "turn/start") {
+                        allowed = p.size() == 3 && p.contains("input") && p.at("input").is_array() && p.at("input").empty() &&
+                                  p.contains("toolOutput") && observationOutput(p.at("toolOutput"), false);
+                    } else if (method == "thread/inject_items" && p.size() == 2 && p.contains("items")) {
+                        const auto& items = p.at("items");
+                        allowed = items.is_array() && items.size() == 1 && observationOutput(items.front(), true);
+                    }
+                }
+            }
         }
-        if (frontend->second.role == protocol::Role::Controller) {
-            return true;
-        }
-        if (!options_.observersMayRead || protocol::classifyJsonRpc(payload) != protocol::JsonRpcKind::Request) {
-            return false;
-        }
-        const std::optional<std::string> method = protocol::jsonRpcMethod(payload);
-        return method && observerMethodIsReadOnly(*method);
+
+        return allowed;
     }
 
     bool CodexBridge::observerMethodIsReadOnly(std::string_view method) const {
@@ -466,7 +547,7 @@ namespace ai::openai::codex::bridge {
             !payload.contains("error")) {
             sendTo(connectionId,
                    protocol::appServerEnvelope(
-                       connectionId, frontend->second.role, nextSequence(), protocol::jsonRpcError(payload["id"], code, reason)));
+                       connectionId, role(frontend->first), nextSequence(), protocol::jsonRpcError(payload["id"], code, reason)));
         } else {
             nlohmann::json details{{"errorCode", code}};
             if (code == -32005 && protocol::classifyJsonRpc(payload) == protocol::JsonRpcKind::Response) {
@@ -488,18 +569,22 @@ namespace ai::openai::codex::bridge {
         }
     }
 
-    void CodexBridge::setController(std::optional<std::string> connectionId) {
-        if (controller_) {
-            const auto previous = frontends_.find(*controller_);
-            if (previous != frontends_.end()) {
-                previous->second.role = protocol::Role::Observer;
-            }
-        }
-        controller_ = std::move(connectionId);
-        if (controller_) {
-            frontends_.at(*controller_).role = protocol::Role::Controller;
-        }
-        broadcastController();
+    protocol::Role CodexBridge::role(const std::string& connectionId) const {
+        return controller_ == connectionId                            ? protocol::Role::Controller
+               : frontends_.at(connectionId).autonomousThread.empty() ? protocol::Role::Observer
+                                                                      : protocol::Role::Autonomous;
+    }
+
+    bool CodexBridge::creating(std::string_view connectionId) const {
+        return std::ranges::any_of(frontendRequestOwners_, [&](const auto& entry) {
+            return entry.second.connectionId == connectionId && entry.second.createsThread;
+        });
+    }
+
+    bool CodexBridge::assigned(std::string_view thread) const {
+        return std::ranges::any_of(frontends_, [&](const auto& entry) {
+            return entry.second.autonomousThread == thread;
+        });
     }
 
     void CodexBridge::sendTo(std::string_view connectionId, const nlohmann::json& message) {
@@ -530,7 +615,18 @@ namespace ai::openai::codex::bridge {
 
     void CodexBridge::broadcastController() {
         const std::optional<std::string_view> id = controller_ ? std::optional<std::string_view>(*controller_) : std::nullopt;
-        broadcast(protocol::controllerEvent(id, nextSequence()));
+        auto event = protocol::controllerEvent(id, nextSequence());
+        if (options_.sharedControl) {
+            auto ids = nlohmann::json::array();
+            for (const auto& [connectionId, frontend] : frontends_) {
+                if (!frontend.autonomousThread.empty()) {
+                    ids.push_back(connectionId);
+                }
+            }
+            event["autonomousConnectionIds"] = std::move(ids);
+        }
+
+        broadcast(event);
     }
 
     bool CodexBridge::sendToAppServer(const nlohmann::json& message, const std::optional<std::string>& answer) {
@@ -650,7 +746,7 @@ namespace ai::openai::codex::bridge {
             if (frontend != frontends_.end()) {
                 sendTo(request.connectionId,
                        protocol::appServerEnvelope(request.connectionId,
-                                                   frontend->second.role,
+                                                   role(request.connectionId),
                                                    nextSequence(),
                                                    protocol::jsonRpcError(request.frontendId, -32002, reason)));
             }

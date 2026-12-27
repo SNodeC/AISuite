@@ -119,7 +119,7 @@ Raw frontend listeners use one common JSONL `SocketContextFactory` over Unix, IP
 
 The default Unix listener uses a private per-user runtime directory: a valid private `XDG_RUNTIME_DIR`, or `/tmp/codex-bridge-<uid>` created with mode `0700`. Its default socket path is shared with CodexUI. Frontend count is bounded (16 by default). Network and RFCOMM listeners remain disabled unless explicitly configured and require the deployment's own identity policy.
 
-Each accepted frontend endpoint registers once and receives a bridge connection identity and role. One frontend is controller according to configured policy; the others are observers. Control transfer is explicit. Disconnecting the controller leaves the role vacant rather than silently selecting another frontend.
+Each accepted frontend endpoint registers once and receives a bridge connection identity and role. One frontend may hold interactive control. In shared mode an autonomous frontend can also claim its own conversation. Control transfer is explicit. Disconnecting the controller leaves the role vacant rather than silently selecting another frontend.
 
 ### Message routing
 
@@ -515,21 +515,15 @@ Recovery is performed by querying app-server again, for example through `thread/
 
 ### Controller model
 
-Only one frontend client is authoritative at a time.
+The default is exclusive control. A controller submits mutations and answers requests. Observers receive notifications and may issue allowed reads. Use explicit handoff between interactive frontends.
 
-- the controller may submit turns, steer, and respond to app-server server-requests
-- observers receive events and may optionally perform allowed read-only requests
-- controller handoff is explicit
-- selected-thread auto-switching is not a bridge policy
-- mutating observer requests are rejected or ignored with diagnostics
+Set `codex --bridge-shared-control=true` to allow one interactive controller and one autonomous controller per conversation. Every connection starts as an observer in this mode, regardless of `--bridge-first-frontend-controller`. Use a trusted listener. Any connected observer can request a vacant grant. A grant limits operations and does not provide tenant isolation.
 
-#### External observations — architecture freeze
-
-The current design is frozen. Each bridge has at most one active controller. Its optional [external observation binding](../guides/agent-providers.md#external-observations) connects one authorized source to one destination conversation. Opening another thread or selecting a different skill does not create another binding or grant controller authority.
-
-For concurrent, independently controlled observation sessions, use separate bridge instances, each with its own controller and binding. Choose separate workspaces for project-specific skills and separate `CODEX_HOME` directories when independent configuration and session storage are needed. Skill selection alone does not require a separate home.
-
-**Deferred design question.** Could one controller manage several independently authorized bindings on the same bridge, each targeting its own conversation? Revisit this only if concurrent sessions need to share a bridge. Preserve explicit controller handoff and a single authority for the provider connection.
+- `bridge.controller.controllerConnectionId` remains the interactive owner. Shared mode adds `autonomousConnectionIds`, an array of connection IDs, including an empty array when none hold a grant.
+- `claim`, `transfer` and `release` retain their interactive meaning. A frontend requests autonomous control using `{"kind":"bridge.controller","action":"claimAutonomous","threadId":"..."}`. It can release its own grant. It cannot transfer it, acquire interactive control at the same time or receive an interactive transfer.
+- The autonomous grant permits the observation SDK's thread check, resume, context insertion and tool-output turn on its thread. A grant for `new` permits one outstanding creation. The correlated app-server reply binds the returned ID. Provider replacement requires a fresh check by the SDK. Disconnect drops that connection's grant.
+- Both controllers may submit to the same conversation. Codex decides how to handle concurrent submissions. A [turn submission](https://github.com/openai/codex/blob/092d3acd6bec3e3a14bdc7e7a2810ab628ab759d/codex-rs/app-server/src/request_processors/turn_processor.rs#L652-L719) can join an active turn. A turn ID cannot identify which input prompted an approval.
+- Local bridge handlers keep precedence. All other server requests, including account requests, go to the interactive owner only. With no interactive owner the bridge refuses them. Pending requests block interactive handoff and fail on owner disconnect. Releasing interactive control leaves autonomous grants in place.
 
 ### Transport model
 
@@ -636,7 +630,8 @@ codex-bridge codex --app-server-executable /path/to/codex --codex-home /path/to/
 | `--app-server-executable PATH` | Owned app-server executable; `codex` by default |
 | `--app-server-transport TRANSPORT` | `stdio` (owned child), `unix`, `websocket-ipv4` or `websocket-ipv6` |
 | `--codex-home PATH` | Sets `CODEX_HOME` only for the spawned child; empty means inherit its environment |
-| `--bridge-first-frontend-controller=BOOL` | Assign first frontend control; default `true`, not authentication |
+| `--bridge-first-frontend-controller=BOOL` | Assign first frontend control in exclusive mode. Default `true`. |
+| `--bridge-shared-control=BOOL` | Require explicit claims and allow autonomous input alongside interactive control. Default `false`. |
 | `--bridge-observer-reads=BOOL` | Permit classified observer reads; default `true`, not tenant isolation |
 | `--bridge-maximum-frame-bytes BYTES` | Positive JSON/frame size bound; default 64 MiB |
 | `--app-server-maximum-queued-input-bytes BYTES` | Positive owned-child stdin queue bound; default 128 MiB |

@@ -145,6 +145,7 @@ namespace ai::openai::codex::frontend {
         const std::optional<std::string>& controllerConnectionId() const noexcept;
         std::optional<protocol::Role> role() const noexcept;
         bool isController() const noexcept;
+        bool hasObservationControl() const noexcept;
         std::uint64_t providerGeneration() const noexcept;
         bool providerReady() const noexcept;
 

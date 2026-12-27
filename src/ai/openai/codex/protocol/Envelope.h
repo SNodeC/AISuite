@@ -13,7 +13,7 @@
 
 namespace ai::openai::codex::protocol {
 
-    enum class Role { Controller, Observer };
+    enum class Role { Controller, Observer, Autonomous };
     enum class AppServerDirection { ToAppServer, FromAppServer };
     enum class JsonRpcKind { Request, Notification, Response, Invalid };
 

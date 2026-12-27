@@ -412,6 +412,39 @@ int main(int argc, char** argv) {
     }
     tick();
 
+    {
+        codex::frontend::AutonomousController agent;
+        auto& frontend = agent.bridge();
+        std::vector<Json> sent;
+        frontend.setSender([&](const Json& frame) {
+            sent.push_back(frame);
+
+            return true;
+        });
+        agent.configure({.conversation = "alpha", .policy = "turn"}, "");
+        frontend.receive(protocol::connectionEvent("opened", "agent", protocol::Role::Observer, 1));
+        frontend.receive(protocol::providerEvent("ready", 1, 2));
+        Json owners{{"kind", "bridge.controller"}, {"controllerConnectionId", "human"}, {"autonomousConnectionIds", Json::array()}};
+        frontend.receive(owners);
+        test.expect(sent.size() == 1 && sent.front().at("action") == "claimAutonomous" && sent.front().at("threadId") == "alpha",
+                    "claim the configured thread while a person controls the session");
+        owners["autonomousConnectionIds"] = {"agent"};
+        frontend.receive(owners);
+        const Json idle{{"thread", {{"id", "alpha"}, {"status", {{"type", "idle"}}}}}};
+        frontend.receive({{"kind", "appserver"}, {"payload", {{"id", sent.back().at("payload").at("id")}, {"result", idle}}}});
+        const auto grant = frontend.observations().status().generation;
+        owners["controllerConnectionId"] = nullptr;
+        frontend.receive(owners);
+        owners["controllerConnectionId"] = "another";
+        frontend.receive(owners);
+        test.expect(agent.ready() && !frontend.isController() && frontend.hasObservationControl() && sent.size() == 2 &&
+                        frontend.observations().status().generation == grant,
+                    "changing operators neither suspends nor replays observations");
+        agent.stop();
+        test.expect(sent.back().at("action") == "release", "stop releases the autonomous grant");
+    }
+    tick();
+
     // Exercise the same accounting across read, handoff and completion boundaries.
     binding.conversation = "alpha";
     binding.policy = "turn";

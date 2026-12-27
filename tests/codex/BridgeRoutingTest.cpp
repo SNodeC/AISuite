@@ -83,6 +83,104 @@ namespace {
                !message.contains("payload") && message.at("details").at("errorCode") == code;
     }
 
+    void sharedControl(tests::codex::TestHarness& test) {
+        using Json = nlohmann::json;
+        Provider provider;
+        Frontend human("interactive"), agent("autonomous"), other("second"), peer("peer");
+        bridge::CodexBridge router({.sharedControl = true});
+        router.setAppServer(&provider);
+        router.appServerConnected();
+        router.setAppServerReady();
+
+        const auto a = router.registerFrontend(agent);
+        const auto h = router.registerFrontend(human);
+        const auto b = router.registerFrontend(other);
+        const auto c = router.registerFrontend(peer);
+        const Json claim{{"kind", "bridge.controller"}, {"action", "claim"}};
+        const Json release{{"kind", "bridge.controller"}, {"action", "release"}};
+        const auto bind = [&](const std::string& id, const std::string& thread) {
+            router.receiveFromFrontend(id, {{"kind", "bridge.controller"}, {"action", "claimAutonomous"}, {"threadId", thread}});
+        };
+
+        bind(a, "alpha");
+        test.expect(!router.controllerConnectionId(), "an autonomous claim leaves interactive control vacant");
+        router.receiveFromFrontend(h, claim);
+        router.receiveFromFrontend(b, claim);
+        test.expect(other.messages.back().value("code", "") == "controller-claim-rejected", "two interactive owners are excluded");
+        bind(b, "alpha");
+        test.expect(other.messages.back().value("code", "") == "controller-claim-rejected", "one autonomous owner per thread");
+        bind(b, "beta");
+        test.expect(human.messages.back().at("autonomousConnectionIds").size() == 2, "independent threads can run concurrently");
+        router.receiveFromFrontend(h, {{"kind", "bridge.controller"}, {"action", "transfer"}, {"targetConnectionId", a}});
+        test.expect(router.controllerConnectionId() == h && human.messages.back().value("code", "") == "controller-transfer-rejected",
+                    "transfer cannot silently promote a bound agent");
+
+        const Json output{{"namespace", "plant"}, {"name", "sensor"}, {"output", "21"}};
+        const Json observation{{"threadId", "alpha"}, {"input", Json::array()}, {"toolOutput", output}};
+        const auto submit = [&](const std::string& id, const std::string& method, const Json& params) {
+            router.receiveFromFrontend(id, envelope({{"jsonrpc", "2.0"}, {"method", method}, {"id", 1}, {"params", params}}));
+        };
+        submit(b, "turn/start", observation);
+        submit(a, "thread/archive", {{"threadId", "alpha"}});
+        submit(a, "turn/start", {{"threadId", "alpha"}, {"input", Json::array()}, {"toolOutput", output}, {"approvalPolicy", "never"}});
+        submit(a, "thread/inject_items", {{"threadId", "alpha"}, {"items", Json::array({{{"type", "message"}}})}});
+        submit(a, "account/login/start", Json::object());
+        test.expect(provider.messages.empty(), "autonomous calls cannot escape their scope, change policy or inject messages");
+
+        submit(a, "turn/start", observation);
+        submit(h, "turn/start", {{"threadId", "alpha"}, {"input", Json::array({{{"type", "text"}, {"text", "Why?"}}})}});
+        test.expect(provider.messages.size() == 2 && provider.messages.at(0).at("id") != provider.messages.at(1).at("id"),
+                    "both submissions reach the provider before either reply");
+        if (provider.messages.size() == 2) {
+            for (const int index : {1, 0}) {
+                router.receiveFromAppServer(
+                    {{"id", provider.messages.at(index).at("id")}, {"result", {{"turn", {{"id", "same"}}}, {"source", index}}}});
+            }
+            test.expect(human.lastPayload() && agent.lastPayload() && human.lastPayload()->at("id") == 1 &&
+                            human.lastPayload()->at("result").at("source") == 1 && agent.lastPayload()->at("id") == 1 &&
+                            agent.lastPayload()->at("result").at("source") == 0,
+                        "same turn ID and overlapping request IDs preserve each private reply");
+        }
+
+        const Json approval{{"id", 9}, {"method", "item/commandExecution/requestApproval"}, {"params", {{"threadId", "alpha"}}}};
+        const auto before = agent.messages.size();
+        router.receiveFromAppServer(approval);
+        router.receiveFromFrontend(h, release);
+        test.expect(agent.messages.size() == before && *human.lastPayload() == approval && router.controllerConnectionId() == h,
+                    "only the interactive owner gets the approval and must answer before release");
+        const Json answer{{"jsonrpc", "2.0"}, {"id", 9}, {"result", {{"decision", "decline"}}}};
+        router.receiveFromFrontend(a, envelope(answer));
+        test.expect(provider.messages.size() == 2 && diagnostic(agent.messages.back(), -32004), "an agent cannot answer for a person");
+        router.receiveFromFrontend(h, envelope(answer));
+        test.expect(provider.messages.size() == 3 && provider.messages.back() == answer, "the owner answers exactly once");
+        router.receiveFromAppServer({{"id", 10}, {"method", "account/chatgptAuthTokens/refresh"}});
+        router.unregisterFrontend(h);
+        test.expect(provider.messages.back().at("error").at("code") == -32011, "disconnect fails a pending account prompt");
+        router.receiveFromAppServer(approval);
+        test.expect(provider.messages.back().at("error").at("code") == -32601, "no interactive owner means refusal");
+        submit(a, "turn/start", observation);
+        test.expect(provider.messages.back().value("method", "") == "turn/start", "interactive loss leaves the observation grant intact");
+
+        const Json context{{"type", "function_call_output"}, {"namespace", "plant"}, {"name", "sensor"}, {"output", "22"}};
+        submit(b, "thread/inject_items", {{"threadId", "beta"}, {"items", Json::array({context})}});
+        test.expect(provider.messages.back().value("method", "") == "thread/inject_items", "a bound agent can add context without a turn");
+
+        bind(c, "new");
+        submit(c, "thread/start", {{"cwd", "/project"}});
+        const auto creation = provider.messages.back().at("id");
+        submit(c, "thread/start", {{"cwd", "/project"}});
+        test.expect(provider.messages.back().at("id") == creation && peer.lastPayload() &&
+                        peer.lastPayload()->at("error").at("code") == -32001,
+                    "only one creation per pending grant");
+        router.receiveFromAppServer({{"id", creation}, {"result", {{"thread", {{"id", "gamma"}}}}}});
+        submit(c, "thread/read", {{"threadId", "gamma"}});
+        test.expect(provider.messages.back().value("method", "") == "thread/read", "creation binds the confirmed thread");
+        router.receiveFromFrontend(c, release);
+        router.unregisterFrontend(a);
+        bind(c, "alpha");
+        test.expect(peer.messages.back().at("autonomousConnectionIds").size() == 2, "disconnect frees just its own scope");
+    }
+
     void responseDirection(tests::codex::TestHarness& test) {
         using Json = nlohmann::json;
         namespace codex = ai::openai::codex;
@@ -554,6 +652,7 @@ int main() {
         test.expect(!session.appServerReady() && !session.controllerConnectionId() && lost == 1 && endpoint.messages.size() == 1,
                     "a refused disconnect error retires the affected provider session once without replay");
     }
+    sharedControl(test);
     protocolRouting(test);
     requestLifecycleRouting(test);
     responseDirection(test);

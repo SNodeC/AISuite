@@ -57,6 +57,7 @@ namespace apps::codex_bridge {
         CLI::Option* maximumFrameBytes_ = nullptr;
         CLI::Option* maximumProviderInputQueueBytes_ = nullptr;
         CLI::Option* firstFrontendController_ = nullptr;
+        CLI::Option* sharedControl_ = nullptr;
         CLI::Option* observerReads_ = nullptr;
         CLI::Option* webSocketEndpoint_ = nullptr;
         CLI::Option* webRoot_ = nullptr;

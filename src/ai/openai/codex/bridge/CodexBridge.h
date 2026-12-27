@@ -29,6 +29,7 @@ namespace ai::openai::codex::bridge {
         bool firstFrontendBecomesController = true;
         bool observersMayRead = true;
         std::size_t maximumFrontends = 16;
+        bool sharedControl = false;
     };
 
     class CodexBridge {
@@ -197,7 +198,7 @@ namespace ai::openai::codex::bridge {
 
         struct FrontendRecord {
             FrontendEndpoint* endpoint;
-            protocol::Role role;
+            std::string autonomousThread;
         };
 
         struct ServerRequestOwner {
@@ -215,6 +216,7 @@ namespace ai::openai::codex::bridge {
             std::string connectionId;
             nlohmann::json frontendId;
             std::string frontendKey;
+            bool createsThread;
         };
 
         void handleAppServerEnvelope(std::string_view connectionId, const nlohmann::json& message);
@@ -226,7 +228,9 @@ namespace ai::openai::codex::bridge {
                             std::string_view message,
                             std::optional<std::string_view> connectionId,
                             nlohmann::json details = nlohmann::json::object());
-        void setController(std::optional<std::string> connectionId);
+        protocol::Role role(const std::string& connectionId) const;
+        bool creating(std::string_view connectionId) const;
+        bool assigned(std::string_view thread) const;
         void sendTo(std::string_view connectionId, const nlohmann::json& message);
         void broadcast(const nlohmann::json& message);
         void broadcastController();

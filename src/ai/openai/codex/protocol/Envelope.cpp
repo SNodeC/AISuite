@@ -9,7 +9,7 @@
 namespace ai::openai::codex::protocol {
 
     std::string_view toString(Role role) noexcept {
-        return role == Role::Controller ? "controller" : "observer";
+        return role == Role::Controller ? "controller" : role == Role::Autonomous ? "autonomous" : "observer";
     }
 
     JsonRpcKind classifyJsonRpc(const nlohmann::json& message) noexcept {

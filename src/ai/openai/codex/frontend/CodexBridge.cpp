@@ -184,6 +184,10 @@ namespace ai::openai::codex::frontend {
         return role_ == protocol::Role::Controller;
     }
 
+    bool CodexBridge::hasObservationControl() const noexcept {
+        return role_ == protocol::Role::Autonomous || isController();
+    }
+
     std::uint64_t CodexBridge::providerGeneration() const noexcept {
         return providerGeneration_;
     }
@@ -330,8 +334,12 @@ namespace ai::openai::codex::frontend {
             controllerConnectionId_ =
                 controller != message.end() && controller->is_string() ? std::optional(controller->get<std::string>()) : std::nullopt;
             if (connectionId_) {
-                role_ = controllerConnectionId_ && *controllerConnectionId_ == *connectionId_ ? protocol::Role::Controller
-                                                                                              : protocol::Role::Observer;
+                const auto ids = message.find("autonomousConnectionIds");
+                const bool autonomous =
+                    ids != message.end() && ids->is_array() && std::find(ids->begin(), ids->end(), *connectionId_) != ids->end();
+                role_ = controllerConnectionId_ == connectionId_ ? protocol::Role::Controller
+                        : autonomous                             ? protocol::Role::Autonomous
+                                                                 : protocol::Role::Observer;
             }
         } else if (kind == "bridge.provider") {
             const auto generation = message.find("providerGeneration");

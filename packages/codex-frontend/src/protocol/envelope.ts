@@ -1,4 +1,4 @@
-export type Role = "controller" | "observer";
+export type Role = "controller" | "observer" | "autonomous";
 export type AppServerDirection = "to-app-server" | "from-app-server";
 export type JsonRpcKind = "request" | "notification" | "response" | "invalid";
 export type JsonRpcId = string | number;

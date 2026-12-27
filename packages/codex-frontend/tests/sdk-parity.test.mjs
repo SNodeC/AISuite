@@ -31,6 +31,17 @@ function readyClient(sender = () => true) {
     return client;
 }
 
+test("interactive and autonomous grants are distinct", () => {
+    const client = readyClient();
+    client.receive({kind: "bridge.controller", controllerConnectionId: "frontend-7", autonomousConnectionIds: ["agent"]});
+    assert.equal(client.isController, true);
+    client.receive({kind: "bridge.controller", controllerConnectionId: "human", autonomousConnectionIds: ["frontend-7"]});
+    assert.equal(client.role, "autonomous");
+    assert.equal(client.isController, false);
+    client.receive({kind: "bridge.controller", controllerConnectionId: "human", autonomousConnectionIds: []});
+    assert.equal(client.role, "observer");
+});
+
 test("JSON-RPC classification matches the permissive C++ frontend classifier", () => {
     assert.equal(classifyJsonRpc({method: "notice", params: {}}), "notification");
     assert.equal(classifyJsonRpc({method: "request", id: 4}), "request");
