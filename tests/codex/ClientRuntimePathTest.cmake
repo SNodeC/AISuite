@@ -30,7 +30,7 @@ function(check_path environment expected)
             "${CMAKE_COMMAND}" -E env "${environment}"
             "XDG_CONFIG_HOME=${TEST_DIRECTORY}/config"
             "XDG_STATE_HOME=${TEST_DIRECTORY}/state" "${CLIENT}" --config-file
-            /dev/null --log-file /dev/null --command-line=complete ${ARGN}
+            /dev/null --log-file /dev/null --show-config ${ARGN}
         RESULT_VARIABLE result
         OUTPUT_VARIABLE output
         ERROR_VARIABLE error
@@ -43,10 +43,14 @@ function(check_path environment expected)
                 "Configuration inspection failed: ${result}\n${output}\n${error}"
         )
     endif()
-    string(FIND "${output}${error}" "remote --sun-path ${expected} local"
-                position
+    # An explicit value overrides the commented default for the same key.
+    string(REGEX MATCHALL
+                 "\n#?codex-controller-unix[.]remote[.]sun-path=[^\n]*" paths
+                 "${output}"
     )
-    if(position EQUAL -1)
+    list(POP_BACK paths path)
+    string(REGEX REPLACE "^[^=]*=" "" value "${path}")
+    if(NOT value STREQUAL "\"${expected}\"")
         message(
             FATAL_ERROR
                 "Expected Unix frontend path ${expected}\n${output}\n${error}"
