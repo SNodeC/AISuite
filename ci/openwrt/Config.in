@@ -1,0 +1,24 @@
+menu "AISuite build options"
+    visible if PACKAGE_aisuite
+
+config AISUITE_BUILD_FRONTEND_SDK
+    bool "Build and stage the TypeScript frontend SDK with host Node.js"
+    default y
+
+config AISUITE_ENABLE_ANTHROPIC
+    bool "Native Anthropic and model compatibility support"
+    default y
+
+config AISUITE_ENABLE_CODEX_FRONTEND_TLS
+    bool "TLS over IPv4 and IPv6"
+    default y
+
+config AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET
+    bool "HTTP and WebSocket frontends"
+    default y
+
+config AISUITE_ENABLE_CODEX_FRONTEND_RFCOMM
+    bool "Bluetooth RFCOMM frontends"
+    default n
+
+endmenu

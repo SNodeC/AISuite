@@ -4,6 +4,7 @@ add_library(
     bridge/CodexBridge.h
     bridge/Endpoint.h
     frontend/CodexAgent.cpp
+    frontend/CodexAgent.h
     frontend/CodexBridge.cpp
     frontend/CodexBridge.h
     frontend/AutonomousController.cpp
@@ -36,8 +37,9 @@ add_library(AISuite::OpenAICodex ALIAS ai-openai-codex)
 if(AISUITE_ENABLE_ANTHROPIC)
     target_sources(
         ai-openai-codex
-        PRIVATE model/ResponsesAdapter.cpp model/ResponsesService.cpp
-                model/ProviderProfile.cpp
+        PRIVATE model/ResponsesAdapter.cpp model/ResponsesAdapter.h
+                model/ResponsesService.cpp model/ResponsesService.h
+                model/ProviderProfile.cpp model/ProviderProfile.h
     )
     target_link_libraries(
         ai-openai-codex
@@ -59,7 +61,7 @@ target_link_libraries(
     PRIVATE snodec::net-un-stream-legacy snodec::net-in-stream-legacy
             snodec::net-in6-stream-legacy
 )
-if(AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET AND TARGET snodec::websocket-server)
+if(AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET)
     target_sources(
         ai-openai-codex
         PRIVATE frontend/WebSocketSubProtocol.cpp
@@ -84,9 +86,13 @@ install(
     EXPORT AISuiteTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT aisuite-dev
 )
-install(
-    DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/aisuite/ai/openai/codex
-    FILES_MATCHING
-    PATTERN "*.h"
-)
+get_target_property(headers ai-openai-codex SOURCES)
+list(FILTER headers INCLUDE REGEX "[.]h$")
+foreach(header IN LISTS headers)
+    get_filename_component(header_dir "${header}" DIRECTORY)
+    install(
+        FILES "${header}"
+        DESTINATION
+            "${CMAKE_INSTALL_INCLUDEDIR}/aisuite/ai/openai/codex/${header_dir}"
+    )
+endforeach()

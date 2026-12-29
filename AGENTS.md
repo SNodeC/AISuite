@@ -12,7 +12,7 @@ The observation integration uses `/home/voc/projects/snodec/build/codex/AISuite/
 
 The terminal-evidence qualification uses `/home/voc/projects/snodec/build/codex/AISuite/obs-terminal` with its private `stage`, `obs-terminal-asan` and `obs-terminal-consumer` under the same parent and `/home/voc/projects/snodec/build/codex/CodexUI/obs-terminal`. Run CTest with umask `0002` inside a private test directory. Preserve the earlier `obs-runtime` stages and evidence.
 
-`VERSION` supplies the CMake project version. The three existing compiled libraries are shared runtime files in `aisuite`; headers, linker names, CMake exports and the frontend SDK belong to `aisuite-dev`. Keep `AISuite::` exported target names. `tests/consumer` compiles and runs against a staged installation. Real app-server, end-to-end and live-provider tests require their documented environments.
+`VERSION` supplies the CMake project version. The bridge and controller belong to `aisuite`. The three static archives, headers, CMake exports and frontend SDK belong to `aisuite-dev` on native systems and the target staging prefix on OpenWrt. Keep `AISuite::` exported target names. `tests/consumer` compiles and runs against a staged installation. Real app-server, end-to-end and live-provider tests require their documented environments.
 
 Formatting and analysis configurations match the shared canonical baseline. Explicit formatting modules discover owned `src/` and `tests/` C++, root/subdirectory and repository-owned `ci/` CMake files and the frontend SDK build definition; generated protocol, third-party, build and checkout files are excluded. Ordinary builds never format sources.
 

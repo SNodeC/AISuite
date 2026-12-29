@@ -8,7 +8,11 @@ build=/tmp/codex/build/aisuite/wave
 mkdir -p "$build" "$OUTPUT_DIR"
 export TMPDIR="$build"
 cmake -S "$SOURCE_DIR" -B "$build" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX=/usr -DAISUITE_BUILD_CODEX_TESTS=ON
+    -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DAISUITE_BUILD_CODEX_TESTS=ON \
+    -DAISUITE_BUILD_APPS=ON -DAISUITE_BUILD_FRONTEND_SDK=ON \
+    -DAISUITE_ENABLE_ANTHROPIC=ON -DAISUITE_ENABLE_CODEX_FRONTEND_TLS=ON \
+    -DAISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET=ON -DAISUITE_ENABLE_CODEX_FRONTEND_RFCOMM=ON
 cmake --build "$build" --parallel "$(nproc)"
 ctest --test-dir "$build" -LE mariadb --output-on-failure
 case "$family" in
@@ -18,3 +22,4 @@ case "$family" in
 esac
 cpack --config "$build/CPackConfig.cmake" -B "$build" -D "CPACK_OUTPUT_FILE_PREFIX=$OUTPUT_DIR" \
     -D "CPACK_PROJECT_CONFIG_FILE=$CI_DIR/package/config.cmake" "$@"
+python3 "$CI_DIR/package/check-packages.py" "$build"

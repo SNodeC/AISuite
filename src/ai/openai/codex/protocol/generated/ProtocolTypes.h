@@ -2589,6 +2589,13 @@ namespace v2 {
     class WriteStatus;
 } // namespace v2
 
+#pragma push_macro("stdin")
+#undef stdin
+#pragma push_macro("stdout")
+#undef stdout
+#pragma push_macro("stderr")
+#undef stderr
+
 namespace root {
     class AbsolutePathBuf final : public Value {
     public:
@@ -29332,6 +29339,10 @@ namespace v2 {
     inline const std::vector<nlohmann::json>& WriteStatus::knownValues() { static const std::vector<nlohmann::json> values{nlohmann::json("ok"), nlohmann::json("okOverridden")}; return values; }
     inline bool WriteStatus::isKnown() const { const auto& values = knownValues(); return std::find(values.begin(), values.end(), getRaw()) != values.end(); }
 } // namespace v2
+
+#pragma pop_macro("stdin")
+#pragma pop_macro("stdout")
+#pragma pop_macro("stderr")
 
 namespace client_requests {
     struct Initialize {

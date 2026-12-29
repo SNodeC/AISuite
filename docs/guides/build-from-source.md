@@ -51,7 +51,9 @@ sudo cmake --install build
 sudo ldconfig
 ```
 
-The installation includes the frontend SDK archive in `share/aisuite/npm/aisuite-frontend.tgz` and standalone `AISuiteFrontend` CMake discovery metadata. Browser consumers do not need an AISuite source checkout or native libraries to use this package.
+Use `find_package(AISuite 4.0.0 CONFIG REQUIRED)` and link the exported targets, such as `AISuite::OpenAICodex`. The [installed consumer test](../../tests/consumer/CMakeLists.txt) demonstrates discovery and linking. Native CPack builds require version 3.19+ and binutils. See the [package overview](../../README.md#platforms-and-packages) and [OpenWrt SDK instructions](../../ci/openwrt/README.md).
+
+The default installation includes the frontend SDK archive in `share/aisuite/npm/aisuite-frontend.tgz` and standalone `AISuiteFrontend` CMake discovery metadata. Browser consumers do not need an AISuite source checkout or native libraries to use this package. For a custom build set `-DAISUITE_BUILD_FRONTEND_SDK=OFF` to omit the npm build, or `-DAISUITE_BUILD_APPS=OFF` for SDK development without executables.
 
 For frontend SDK development, see the [TypeScript SDK guide](../../packages/codex-frontend/README.md#banner). For a first working bridge connection, return to [First success](../../README.md#first-success).
 

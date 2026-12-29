@@ -224,13 +224,13 @@ The documented native build targets Linux with a C++20 toolchain, CMake 3.18+ an
 
 ### Install
 
-The shared distribution-package pipeline does not publish AISuite binary packages yet; use the [source build and installation guide](docs/guides/build-from-source.md#banner).
+Check the [target list](ci/packages.json) and [signed package feeds](https://github.com/SNodeC/Packages#readme) for an available version. On a configured native system use `apt install aisuite` or `dnf install aisuite` for the bridge and controller. Install `aisuite-dev` for headers, static libraries, CMake targets and the frontend npm archive. SDK consumers that connect to an existing bridge can install the development package alone.
 
-The Rocky Linux 9 package hook activates GCC Toolset 14.
+Upgrade the selected packages and their matching SNode.C modules together. The complete `snodec` installation remains an independent choice. Rebuild consumers of the static SDK when updating its linked code. See [OpenWrt packaging](ci/openwrt/README.md) for the 24.10 and 25.12 targets, and the [source build guide](docs/guides/build-from-source.md#banner) for custom configurations.
 
 ## Releases
 
-No GitHub release has been published yet. Build from the source checkout; future release notes will appear on the [releases page](https://github.com/SNodeC/AISuite/releases). The frontend SDK is built and installed from source, then consumed as an installed npm archive rather than a published npm release.
+Check the [releases page](https://github.com/SNodeC/AISuite/releases) for release notes. The frontend SDK is distributed as an installed npm archive.
 
 ## Contributing
 

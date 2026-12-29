@@ -2,7 +2,7 @@
   "schema": 2,
   "package": "aisuite",
   "title": "AISuite",
-  "releases": ">=0.2.0",
+  "releases": ">=4.0.0",
   "depends_on": [
     {
       "package": "snodec",
@@ -11,7 +11,9 @@
   ],
   "build": {
     "deb": "ci/package/native.sh",
-    "rpm": "ci/package/native.sh"
+    "rpm": "ci/package/native.sh",
+    "openwrt": "ci/package/openwrt.sh",
+    "openwrt_register": "ci/package/openwrt-register.sh"
   },
   "build_dependencies": {
     "deb": [
@@ -27,11 +29,13 @@
       "libmagic-dev",
       "libbluetooth-dev",
       "libmariadb-dev",
-      "libncurses-dev"
+      "libncurses-dev",
+      "python3"
     ],
     "rpm": [
       "cmake",
       "gcc-c++",
+      "cpio",
       "make",
       "pkgconf-pkg-config",
       "nodejs",
@@ -42,9 +46,14 @@
       "file-devel",
       "bluez-libs-devel",
       "mariadb-connector-c-devel",
-      "ncurses-devel"
+      "ncurses-devel",
+      "python3"
     ],
-    "openwrt": [],
+    "openwrt": [
+      "nlohmannjson",
+      "ca-bundle",
+      "openssl"
+    ],
     "rpm@rocky-9": [
       "gcc-toolset-14-gcc-c++"
     ]
@@ -75,6 +84,20 @@
     "rocky-10-x86_64",
     "rocky-10-aarch64",
     "raspberrypios-bookworm-arm64",
-    "raspberrypios-trixie-arm64"
+    "raspberrypios-trixie-arm64",
+    "openwrt-24.10-aarch64_cortex-a53",
+    "openwrt-24.10-aarch64_generic",
+    "openwrt-24.10-arm_cortex-a7_neon-vfpv4",
+    "openwrt-24.10-arm_cortex-a9",
+    "openwrt-24.10-mips_24kc",
+    "openwrt-24.10-mipsel_24kc",
+    "openwrt-24.10-x86_64",
+    "openwrt-25.12-aarch64_cortex-a53",
+    "openwrt-25.12-aarch64_generic",
+    "openwrt-25.12-arm_cortex-a7_neon-vfpv4",
+    "openwrt-25.12-arm_cortex-a9",
+    "openwrt-25.12-mips_24kc",
+    "openwrt-25.12-mipsel_24kc",
+    "openwrt-25.12-x86_64"
   ]
 }

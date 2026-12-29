@@ -1,5 +1,7 @@
 # Repository-owned package builds
 
-Schema 2 declares the SNode.C requirement as `>=7.0.0,<8.0.0`, matching the CMake requirement for SNode.C 7.0.0 or a later 7.x release. Target lists and family prerequisites are unchanged. Rocky 9's compiler selection and activation belong to this repository's declaration and hook.
+[Schema 2](packages.json) declares SNode.C 7.x for AISuite releases starting at 4.0.0. Earlier sources lack the OpenWrt SDK support. Core-ci selects a compatible release and freezes the exact version and revision per target. The worker supplies tagged source in `SOURCE_DIR`, packaging files in `CI_DIR` and bindings in `DEPENDENCIES_JSON`. Rocky Linux 9 builds use GCC Toolset 14.
 
-The chain supplies tagged source/submodules in `SOURCE_DIR`, independent CI assets in `CI_DIR`, and frozen dependency selections in `DEPENDENCIES_JSON`. The native hook selects its CPack project configuration through `CI_DIR`; local CPack uses that same configuration. Native metadata records exact resolved versions/revisions. Core-ci validates compatibility ranges while planning. The selected SNode.C 7.x version and revision are frozen for each build.
+The native and [OpenWrt](openwrt/README.md) hooks enable the applications, provider adapters, TLS, WebSocket, RFCOMM and both SDKs. Native packages separate the bridge and controller from the static SDK and frontend archive. OpenWrt stages development files for subsequent builds. The package checks inspect the resulting archives and SDK exports.
+
+Native DEB and RPM generation requires CPack 3.19+ and binutils. Local CPack uses the same component rules without worker variables. Packaged SNode.C modules supply exact DEB shared library requirements. The packaging script inspects ELF entries for RPM and unpackaged SDKs, and CMake link interfaces for development requirements. The worker pins these modules to the frozen framework version and revision.

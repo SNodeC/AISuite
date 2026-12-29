@@ -16,6 +16,7 @@ include(iwyu)
 set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME aisuite-dev)
 
 option(AISUITE_BUILD_APPS "Build AISuite applications" ON)
+option(AISUITE_BUILD_FRONTEND_SDK "Package the npm frontend SDK" ON)
 option(AISUITE_BUILD_CODEX_TESTS "Build the focused codex tests" OFF)
 option(AISUITE_ENABLE_ANTHROPIC
        "Build native Anthropic and Codex model compatibility support" ON
@@ -26,6 +27,7 @@ option(AISUITE_ENABLE_ASAN "Build AISuite with AddressSanitizer" OFF)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+option(CMAKE_POSITION_INDEPENDENT_CODE "Build a position-independent SDK" ON)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN TRUE)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
@@ -126,6 +128,20 @@ option(AISUITE_ENABLE_CODEX_FRONTEND_RFCOMM
        ${AISUITE_CODEX_FRONTEND_RFCOMM_DEFAULT}
 )
 
+# The static SDK exports both public and link-only dependencies.
+if(AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET)
+    list(APPEND AISUITE_SNODEC_COMPONENTS websocket-server http-client
+         websocket-client
+    )
+endif()
+if(AISUITE_ENABLE_ANTHROPIC)
+    find_package(OpenSSL REQUIRED)
+    list(APPEND AISUITE_SNODEC_COMPONENTS http-client http-server
+         net-in-stream-tls
+    )
+endif()
+list(REMOVE_DUPLICATES AISUITE_SNODEC_COMPONENTS)
+
 set(AISUITE_SNODEC_OPTIONAL_COMPONENTS)
 if(AISUITE_BUILD_APPS)
     list(APPEND AISUITE_SNODEC_OPTIONAL_COMPONENTS net-stdio-stream)
@@ -142,16 +158,9 @@ if(AISUITE_BUILD_APPS OR AISUITE_BUILD_CODEX_TESTS)
         )
     endif()
     if(AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET)
-        list(
-            APPEND
-            AISUITE_SNODEC_OPTIONAL_COMPONENTS
-            http-server
-            http-server-express
-            http-server-express-legacy-in
-            http-server-express-legacy-in6
-            websocket-server
-            http-client
-            websocket-client
+        list(APPEND AISUITE_SNODEC_OPTIONAL_COMPONENTS http-server
+             http-server-express http-server-express-legacy-in
+             http-server-express-legacy-in6
         )
         if(AISUITE_BUILD_CODEX_TESTS)
             list(APPEND AISUITE_SNODEC_OPTIONAL_COMPONENTS
@@ -165,23 +174,19 @@ if(AISUITE_BUILD_APPS OR AISUITE_BUILD_CODEX_TESTS)
         endif()
     endif()
 endif()
-if(AISUITE_SNODEC_OPTIONAL_COMPONENTS)
-    find_package(
-        snodec 7.0.0 CONFIG REQUIRED
-        COMPONENTS ${AISUITE_SNODEC_OPTIONAL_COMPONENTS}
-    )
-endif()
+find_package(
+    snodec 7.0.0 CONFIG REQUIRED
+    COMPONENTS ${AISUITE_SNODEC_COMPONENTS}
+               ${AISUITE_SNODEC_OPTIONAL_COMPONENTS}
+)
 
-add_subdirectory(packages/codex-frontend)
+if(AISUITE_BUILD_FRONTEND_SDK)
+    add_subdirectory(packages/codex-frontend)
+endif()
 
 add_subdirectory(src/ai/agent)
 add_subdirectory(src/ai/model)
 if(AISUITE_ENABLE_ANTHROPIC)
-    find_package(OpenSSL REQUIRED)
-    find_package(
-        snodec 7.0.0 CONFIG REQUIRED COMPONENTS http-client http-server
-                                                net-in-stream-tls
-    )
     add_subdirectory(src/ai/http)
     add_subdirectory(src/ai/providers/anthropic)
 endif()

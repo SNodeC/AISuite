@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
 project(AISuiteConsumer LANGUAGES CXX)
 find_package(AISuite CONFIG REQUIRED)
+
+include(CheckPIESupported)
+check_pie_supported()
 add_executable(aisuite-consumer main.cpp)
+set_property(TARGET aisuite-consumer PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(aisuite-consumer PRIVATE AISuite::OpenAICodex)
 enable_testing()
 add_test(NAME installed-consumer COMMAND aisuite-consumer)

@@ -538,10 +538,16 @@ output += `    class Value {\n    public:\n        Value() = default;\n        e
 
 output += "namespace root {\n" + rootDefinitions.map((entry) => `    class ${entry.name};`).join("\n") + "\n} // namespace root\n\n";
 output += "namespace v2 {\n" + v2Definitions.map((entry) => `    class ${entry.name};`).join("\n") + "\n} // namespace v2\n\n";
+// musl defines these protocol field names as parenthesized stdio macros.
+// Keep the public accessor names and restore the caller's macros afterwards.
+const stdioMacros = ["stdin", "stdout", "stderr"];
+output += stdioMacros.map((name) => `#pragma push_macro("${name}")\n#undef ${name}\n`).join("") + "\n";
 output += "namespace root {\n" + rootDefinitions.map(classDeclaration).join("\n\n") + "\n} // namespace root\n\n";
 output += "namespace v2 {\n" + v2Definitions.map(classDeclaration).join("\n\n") + "\n} // namespace v2\n\n";
 output += "namespace root {\n" + rootDefinitions.map(classDefinitions).filter(Boolean).join("\n") + "\n} // namespace root\n\n";
 output += "namespace v2 {\n" + v2Definitions.map(classDefinitions).filter(Boolean).join("\n") + "\n} // namespace v2\n\n";
+output += stdioMacros.map((name) => `#pragma pop_macro("${name}")\n`).join("") + "\n";
+
 output += "namespace client_requests {\n" + clientRequests.map(operationDeclaration).join("\n\n") + "\n} // namespace client_requests\n\n";
 output += "namespace server_requests {\n" + serverRequests.map(operationDeclaration).join("\n\n") + "\n} // namespace server_requests\n\n";
 output += "namespace client_notifications {\n" + clientNotifications.map(operationDeclaration).join("\n\n") + "\n} // namespace client_notifications\n\n";
