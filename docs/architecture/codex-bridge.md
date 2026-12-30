@@ -925,7 +925,7 @@ Standard input is nonblocking and integrated with the SNode.C event loop. Explic
 
 ### Build, install, and CI implementation
 
-`AISUITE_BUILD_CODEX_TESTS` registers only the focused `tests/codex` suite. There is no compatibility build switch or second Codex implementation in the canonical source tree.
+`BUILD_PACKAGING_TESTS` enables deterministic functional cases. `BUILD_DEVELOPMENT_TESTS` enables process inspection and opt-in integrations. Both are off by default and can be combined.
 
 The library headers, `AISuite::OpenAICodex` target, `codex-bridge`, and `codex-controller` are installable. The package configuration resolves the SNode.C components required by the exported static library. CI checks out and builds SNode.C default branch/HEAD, builds with parallelism eight, prepares the shared SNode.C runtime directories before parallel process tests, runs the focused tests, and verifies installation.
 
@@ -944,7 +944,7 @@ The codex test suite validates the narrow bridge architecture at its actual boun
 
 ### Build and registration boundary
 
-Only `tests/codex` is registered when `AISUITE_BUILD_CODEX_TESTS` is enabled. Every codex test target is named explicitly; there is no recursive discovery that could silently add unrelated or broad tests.
+The registrations in `tests/codex` and, with Anthropic enabled, `tests/model` name each case explicitly.
 
 The focused suite is divided by responsibility:
 
@@ -1082,7 +1082,7 @@ real Codex app-server
     -> frontend CodexBridge typed callback and event handler
 ```
 
-The real cases use a fresh temporary `CODEX_HOME` per test and remove it after the owned app-server has stopped. They create a thread but do not start a model turn, so transport/schema acceptance does not consume workload-model credits. The discovered `codex` executable is recorded in the CTest command. If no executable is available at CMake configuration time, these real-process cases are not registered; that absence is visible in the test inventory.
+The real cases use a fresh temporary `CODEX_HOME` per test and remove it after the owned app-server has stopped. They create a thread but do not start a model turn, so transport/schema acceptance does not consume workload-model credits. To register these cases, enable `BUILD_DEVELOPMENT_TESTS` and set `AISUITE_CODEX_CODEX_EXECUTABLE` to the intended executable path. CTest records that path in the command.
 
 The test bridge server likewise uses the production shape:
 

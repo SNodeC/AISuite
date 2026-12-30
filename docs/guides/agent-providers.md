@@ -139,10 +139,11 @@ The Codex compatibility profile deliberately sets thinking **disabled**. It does
 ## Verification and opt-in coding turn
 
 ```sh
-cmake -S . -B "$BUILD_DIR" -DAISUITE_BUILD_CODEX_TESTS=ON
+cmake -S . -B "$BUILD_DIR" -DBUILD_PACKAGING_TESTS=ON \
+  -DBUILD_DEVELOPMENT_TESTS=ON -DAISUITE_CODEX_CODEX_EXECUTABLE="$(command -v codex)"
 cmake --build "$BUILD_DIR" --parallel 8
 ctest --test-dir "$BUILD_DIR" -L focused --output-on-failure
-ctest --test-dir "$BUILD_DIR" -R 'CodexModelCatalogTest|CodexAnthropicCodingTurnMock' --output-on-failure
+ctest --test-dir "$BUILD_DIR" -R 'CodexModelCatalogTest|CodexAnthropicCodingTurnMock' --no-tests=error --output-on-failure
 ```
 
 `CodexModelCatalogTest` uses the actual installed Codex app-server over stdio to verify catalog loading, model discovery and Anthropic thread selection without making a model request. It needs no Anthropic credential.

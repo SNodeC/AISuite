@@ -8,13 +8,18 @@ build=/tmp/codex/build/aisuite/wave
 mkdir -p "$build" "$OUTPUT_DIR"
 export TMPDIR="$build"
 cmake -S "$SOURCE_DIR" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_PACKAGING_TESTS=ON -DBUILD_DEVELOPMENT_TESTS=OFF \
     -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DAISUITE_BUILD_CODEX_TESTS=ON \
     -DAISUITE_BUILD_APPS=ON -DAISUITE_BUILD_FRONTEND_SDK=ON \
     -DAISUITE_ENABLE_ANTHROPIC=ON -DAISUITE_ENABLE_CODEX_FRONTEND_TLS=ON \
     -DAISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET=ON -DAISUITE_ENABLE_CODEX_FRONTEND_RFCOMM=ON
+# A frozen source revision must implement the selected test suite.
+grep -qx 'BUILD_PACKAGING_TESTS:BOOL=ON' "$build/CMakeCache.txt" || {
+    echo 'Source revision does not support packaging tests' >&2
+    exit 1
+}
 cmake --build "$build" --parallel "$(nproc)"
-ctest --test-dir "$build" -LE mariadb --output-on-failure
+ctest --test-dir "$build" --no-tests=error --output-on-failure
 case "$family" in
     deb) set -- -G DEB -D "CPACK_PACKAGE_VERSION=$PACKAGE_VERSION-$PACKAGE_RELEASE" ;;
     rpm) set -- -G RPM -D "CPACK_PACKAGE_VERSION=$PACKAGE_VERSION" \

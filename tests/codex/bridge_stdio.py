@@ -13,7 +13,7 @@ import time
 import unittest
 
 
-class BridgeStdio(unittest.TestCase):
+class BridgeFixture(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -129,6 +129,8 @@ class BridgeStdio(unittest.TestCase):
         self.assertEqual(response["result"]["wire"], "stdio-jsonl")
         return bridge, provider
 
+
+class BridgeProcesses(BridgeFixture):
     def test_controller_reconnect_quit(self):
         self.launch(self.controller())
         first = self.hierarchy()
@@ -149,13 +151,6 @@ class BridgeStdio(unittest.TestCase):
         self.assertEqual(self.child.wait(timeout=8), 0, self.diagnostics())
         for pid in ids:
             self.assertFalse(Path(f"/proc/{pid}").exists())
-
-    def test_controller_failed_exec(self):
-        argv = self.controller()
-        argv[-1] = str(self.root / "missing")
-        self.launch(argv)
-        self.assertEqual(self.child.wait(timeout=8), 1, self.diagnostics())
-        self.assertIn(b"private bridge", self.child.stdout.read())
 
     def test_controller_unexpected_exit(self):
         self.launch(self.controller())
@@ -263,6 +258,15 @@ class BridgeStdio(unittest.TestCase):
                 self.stopped()
             self.assertEqual(self.child.stdout.read(), b"")
 
+
+class BridgeStdio(BridgeFixture):
+    def test_controller_failed_exec(self):
+        argv = self.controller()
+        argv[-1] = str(self.root / "missing")
+        self.launch(argv)
+        self.assertEqual(self.child.wait(timeout=8), 1, self.diagnostics())
+        self.assertIn(b"private bridge", self.child.stdout.read())
+
     @unittest.skipUnless(len(sys.argv) > 4 and sys.argv[4], "WebSocket support disabled")
     def test_external_provider(self):
         self.external("provider.sock")
@@ -355,4 +359,4 @@ class BridgeStdio(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=[sys.argv[0]])
+    unittest.main(argv=[sys.argv[0], *sys.argv[5:]])

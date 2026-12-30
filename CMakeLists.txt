@@ -17,7 +17,12 @@ set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME aisuite-dev)
 
 option(AISUITE_BUILD_APPS "Build AISuite applications" ON)
 option(AISUITE_BUILD_FRONTEND_SDK "Package the npm frontend SDK" ON)
-option(AISUITE_BUILD_CODEX_TESTS "Build the focused codex tests" OFF)
+option(BUILD_PACKAGING_TESTS "Build functional tests for distribution packages"
+       OFF
+)
+option(BUILD_DEVELOPMENT_TESTS
+       "Build additional development and qualification tests" OFF
+)
 option(AISUITE_ENABLE_ANTHROPIC
        "Build native Anthropic and Codex model compatibility support" ON
 )
@@ -146,7 +151,10 @@ set(AISUITE_SNODEC_OPTIONAL_COMPONENTS)
 if(AISUITE_BUILD_APPS)
     list(APPEND AISUITE_SNODEC_OPTIONAL_COMPONENTS net-stdio-stream)
 endif()
-if(AISUITE_BUILD_APPS OR AISUITE_BUILD_CODEX_TESTS)
+if(AISUITE_BUILD_APPS
+   OR BUILD_PACKAGING_TESTS
+   OR BUILD_DEVELOPMENT_TESTS
+)
     if(AISUITE_ENABLE_CODEX_FRONTEND_TLS)
         list(APPEND AISUITE_SNODEC_OPTIONAL_COMPONENTS net-in-stream-tls
              net-in6-stream-tls
@@ -162,7 +170,7 @@ if(AISUITE_BUILD_APPS OR AISUITE_BUILD_CODEX_TESTS)
              http-server-express http-server-express-legacy-in
              http-server-express-legacy-in6
         )
-        if(AISUITE_BUILD_CODEX_TESTS)
+        if(BUILD_PACKAGING_TESTS OR BUILD_DEVELOPMENT_TESTS)
             list(APPEND AISUITE_SNODEC_OPTIONAL_COMPONENTS
                  http-server-express-legacy-un
             )
@@ -197,9 +205,14 @@ if(AISUITE_BUILD_APPS)
     add_subdirectory(src/apps/codex-controller)
 endif()
 
-if(AISUITE_BUILD_CODEX_TESTS)
-    include(CTest)
-    enable_testing()
+enable_testing()
+if(BUILD_PACKAGING_TESTS OR BUILD_DEVELOPMENT_TESTS)
+    if(BUILD_DEVELOPMENT_TESTS)
+        set(AISUITE_CODEX_CODEX_EXECUTABLE
+            ""
+            CACHE FILEPATH "Codex executable for real app-server tests"
+        )
+    endif()
     add_subdirectory(tests/codex)
     if(AISUITE_ENABLE_ANTHROPIC)
         add_subdirectory(tests/model)

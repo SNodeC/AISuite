@@ -81,7 +81,9 @@ options = (Path(__file__).parents[1] / "openwrt/Config.in").read_text()
 required = set(re.findall(r"^config (\w+)", options, re.MULTILINE))
 required.add("AISUITE_BUILD_APPS")
 if not sdk:
-    required.add("AISUITE_BUILD_CODEX_TESTS")
+    required.add("BUILD_PACKAGING_TESTS")
+if "BUILD_DEVELOPMENT_TESTS" in enabled or (sdk and "BUILD_PACKAGING_TESTS" in enabled):
+    raise SystemExit("Unexpected test suite enabled in distribution build")
 if missing := required - enabled:
     raise SystemExit(f"Missing distribution features in {cache}: {sorted(missing)}")
 
@@ -105,7 +107,7 @@ for path in Path(os.environ["OUTPUT_DIR"]).glob("*." + family):
             subprocess.run(["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                             f"-DCMAKE_PREFIX_PATH={root / 'usr'}"], check=True)
             subprocess.run(["cmake", "--build", build], check=True)
-            subprocess.run(["ctest", "--test-dir", build, "--output-on-failure"], check=True)
+            subprocess.run(["ctest", "--test-dir", build, "--no-tests=error", "--output-on-failure"], check=True)
             if any(module.startswith("snodec-http-") for module in modules):
                 if ("libmagic-dev" if family == "deb" else "file-devel") not in requires:
                     raise SystemExit("The exported HTTP targets require the libmagic linker name")

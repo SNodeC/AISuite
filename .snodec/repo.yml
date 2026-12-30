@@ -11,9 +11,11 @@ ci:
   - snode.c@source
   cmake_options:
   - -DCMAKE_BUILD_TYPE=Debug
-  - -DAISUITE_BUILD_CODEX_TESTS=ON
+  - -DBUILD_PACKAGING_TESTS=ON
+  - -DBUILD_DEVELOPMENT_TESTS=OFF
   - -DAISUITE_BUILD_APPS=ON
   ctest_args:
+  - --no-tests=error
   - --output-on-failure
   - --parallel
   - '8'

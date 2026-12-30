@@ -33,10 +33,16 @@ cmake -S . -B build \
   -DCMAKE_INSTALL_PREFIX=/usr/local \
   -DCMAKE_PREFIX_PATH="/path/to/snodec/prefix" \
   -DAISUITE_BUILD_APPS=ON \
-  -DAISUITE_BUILD_CODEX_TESTS=ON
+  -DBUILD_PACKAGING_TESTS=ON
 cmake --build build --parallel 14
-ctest --test-dir build -L codex --output-on-failure --parallel 14
+ctest --test-dir build --output-on-failure --parallel 14
 ```
+
+Both test switches default to `OFF`. The example runs the functional suite
+with local peers. Enable `-DBUILD_DEVELOPMENT_TESTS=ON` independently for
+Linux process and descriptor checks. Enable both to run both groups.
+[Real app-server tests](agent-providers.md#verification-and-opt-in-coding-turn)
+also require an explicit executable path. The billable test has a separate opt-in.
 
 Set `-DAISUITE_ENABLE_ANTHROPIC=OFF` for the direct Codex/OpenAI path without the model-provider HTTP/TLS dependencies. Optional frontend transports are selected from available SNode.C components and can be configured with `AISUITE_ENABLE_CODEX_FRONTEND_TLS`, `AISUITE_ENABLE_CODEX_FRONTEND_WEBSOCKET` and `AISUITE_ENABLE_CODEX_FRONTEND_RFCOMM`.
 
