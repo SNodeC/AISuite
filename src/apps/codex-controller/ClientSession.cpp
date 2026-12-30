@@ -11,7 +11,6 @@
 #include "apps/codex-controller/Presenter.h"
 
 #include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <type_traits>
 #include <utility>

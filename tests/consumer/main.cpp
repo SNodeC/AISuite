@@ -1,8 +1,12 @@
+#include <ai/agent/Observation.h>
 #include <ai/model/Provider.h>
 #include <ai/openai/codex/frontend/AutonomousController.h>
 #include <ai/openai/codex/frontend/CodexBridge.h>
+#include <ai/openai/codex/frontend/Observations.h>
 #include <ai/openai/codex/protocol/JsonLineFramer.h>
 #include <nlohmann/json.hpp>
+#include <string>
+#include <variant>
 
 int main() {
     ai::openai::codex::protocol::JsonLineFramer framer(1024);

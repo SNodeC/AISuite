@@ -1,10 +1,23 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later OR MIT */
+#include "ai/agent/Observation.h"
+
 #include "TestHarness.h"
 #include "ai/openai/codex/frontend/AutonomousController.h"
+#include "ai/openai/codex/frontend/CodexBridge.h"
+#include "ai/openai/codex/frontend/Observations.h"
 #include "ai/openai/codex/protocol/Envelope.h"
+#include "ai/openai/codex/protocol/generated/ProtocolTypes.h"
 
+#include <chrono>
 #include <core/SNodeC.h>
+#include <cstdint>
+#include <nlohmann/json.hpp>
+#include <optional>
 #include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
     using namespace ai::agent;

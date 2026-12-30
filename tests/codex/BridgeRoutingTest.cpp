@@ -132,7 +132,7 @@ namespace {
         test.expect(provider.messages.size() == 2 && provider.messages.at(0).at("id") != provider.messages.at(1).at("id"),
                     "both submissions reach the provider before either reply");
         if (provider.messages.size() == 2) {
-            for (const int index : {1, 0}) {
+            for (const std::size_t index : {1U, 0U}) {
                 router.receiveFromAppServer(
                     {{"id", provider.messages.at(index).at("id")}, {"result", {{"turn", {{"id", "same"}}}, {"source", index}}}});
             }

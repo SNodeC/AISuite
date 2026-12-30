@@ -1,8 +1,14 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later OR MIT */
 #include "ai/openai/codex/frontend/AutonomousController.h"
 
+#include "ai/openai/codex/frontend/Observations.h"
+
 #include <fcntl.h>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <stdexcept>
 #include <unistd.h>
+#include <utility>
 
 namespace ai::openai::codex::frontend {
     AutonomousController::AutonomousController() {

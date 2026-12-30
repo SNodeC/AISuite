@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later OR MIT */
 #pragma once
 
+#include "ai/agent/Observation.h"
 #include "ai/openai/codex/frontend/CodexBridge.h"
+
+#include <cstdint>
+#include <string>
 
 namespace ai::openai::codex::frontend {
     class AutonomousController {

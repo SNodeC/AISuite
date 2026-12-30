@@ -5,6 +5,7 @@
 #ifndef AI_OPENAI_CODEX_FRONTEND_CODEXBRIDGE_H
 #define AI_OPENAI_CODEX_FRONTEND_CODEXBRIDGE_H
 
+#include "ai/agent/Observation.h"
 #include "ai/openai/codex/frontend/Observations.h"
 #include "ai/openai/codex/protocol/Envelope.h"
 #include "ai/openai/codex/protocol/generated/ProtocolTypes.h"

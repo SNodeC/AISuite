@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <compare>
 #include <core/EventReceiver.h>
+#include <functional>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <ranges>
@@ -214,16 +216,14 @@ namespace ai::openai::codex::frontend {
     template <typename Operation, typename Callback>
     void Observations::request(Json params, Callback callback) {
         if (authorized() && pending_ == Pending::None) {
-            pending_ = std::is_same_v<Operation, ThreadStart>
-                           ? Pending::Creation
-                           : (std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems> ? Pending::Submission
-                                                                                                                   : Pending::Request);
+            constexpr bool creation = std::is_same_v<Operation, ThreadStart>;
+            constexpr bool submission = std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems>;
+            pending_ = creation ? Pending::Creation : (submission ? Pending::Submission : Pending::Request);
+
             try {
                 sdk_.requestTyped<Operation>(
                     std::make_optional(std::move(params)),
-                    [this, epoch = status_.generation, callback = std::move(callback)](typename Operation::Response& response) {
-                        constexpr bool creation = std::is_same_v<Operation, ThreadStart>;
-                        constexpr bool submission = std::is_same_v<Operation, TurnStart> || std::is_same_v<Operation, ThreadInjectItems>;
+                    [=, this, epoch = status_.generation](typename Operation::Response& response) {
                         const auto pending = std::exchange(pending_, Pending::None);
                         const auto code = response.jsonRpcErrorCode();
                         const bool lost = code == -32020 || code == -32002;

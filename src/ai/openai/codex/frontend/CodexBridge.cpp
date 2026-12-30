@@ -4,12 +4,11 @@
 
 #include "ai/openai/codex/frontend/CodexBridge.h"
 
-#include "ai/agent/Observation.h"
-
 #include <algorithm>
 #include <cstddef>
 #include <iostream>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace ai::openai::codex::frontend {
