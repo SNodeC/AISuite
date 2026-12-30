@@ -28,6 +28,10 @@ def unpack(path, root):
         fmt = "%{NAME} %{VERSION}-%{RELEASE} %{ARCH}"
         name, version, arch = subprocess.check_output(["rpm", "-qp", "--qf", fmt, path], text=True).split()
         requires = subprocess.check_output(["rpm", "-qp", "--requires", path], text=True).splitlines()
+        modes = subprocess.check_output(["rpm", "-qp", "--qf", "[%{FILEMODES:perms} %{FILENAMES}\n]", path], text=True)
+        for entry in modes.splitlines():
+            if entry.startswith("d") and (entry[5] == "w" or entry[8] == "w"):
+                raise SystemExit(f"Unexpected writable package directory: {entry}")
         data = subprocess.check_output(["rpm2cpio", path])
         subprocess.run(["cpio", "--quiet", "-id", "--no-absolute-filenames"], cwd=root, input=data, check=True)
     else:
@@ -37,7 +41,7 @@ def unpack(path, root):
         requires = info["depends"]
         subprocess.run([apk, "extract", "--allow-untrusted", "--no-chown", "--destination", root, path], check=True)
 
-    if version != expected_version or arch not in {target["arch"], "all", "noarch"}:
+    if version != expected_version or arch != target["arch"]:
         raise SystemExit(f"Unexpected package identity: {name} {version} {arch}")
 
     return name, requires
@@ -47,8 +51,14 @@ def check_sdk(root):
     export, = (root / "usr").rglob("AISuiteTargets.cmake")
     targets = export.read_text()
     components = {"snodec-" + component for component in re.findall(r"snodec::([-a-z0-9]+)", targets)}
-    if not components or not (root / "usr/include/aisuite").is_dir() or not (root / "usr/share/aisuite/npm/aisuite-frontend.tgz").is_file():
-        raise SystemExit("Incomplete C++ or frontend SDK")
+    if not components or not (root / "usr/include/aisuite/ai/openai/codex/frontend/AutonomousController.h").is_file():
+        raise SystemExit("Missing C++ SDK dependencies or controller API")
+    if not (root / "usr/share/aisuite/npm/aisuite-frontend.tgz").is_file():
+        raise SystemExit("Missing frontend SDK")
+    for archive in ("libai-openai-codex.a", "libai-http-streaming.a", "libai-anthropic.a"):
+        library, = (root / "usr").rglob(archive)
+        if not library.stat().st_size:
+            raise SystemExit(f"Empty SDK archive: {archive}")
     if sdk and (str(sdk) in targets or any(os.fsencode(sdk) in lib.read_bytes() for lib in (root / "usr/lib").glob("libai-*.a"))):
         raise SystemExit("The CMake exports or static archives embed the SDK path")
 
@@ -64,7 +74,16 @@ if sdk:
     pin = f"={framework['version']}-r{framework['revision']}"
 else:
     pin = f"={version}~{target['codename']}" if family == "deb" else f"={version}.{target['disttag']}"
-    cache = (Path(sys.argv[1]) / "CMakeCache.txt").read_text().splitlines()
+
+cache = sdk / "tmp/aisuite.cache" if sdk else Path(sys.argv[1]) / "CMakeCache.txt"
+enabled = {line.split(":", 1)[0] for line in cache.read_text().splitlines() if line.endswith(":BOOL=ON")}
+options = (Path(__file__).parents[1] / "openwrt/Config.in").read_text()
+required = set(re.findall(r"^config (\w+)", options, re.MULTILINE))
+required.add("AISUITE_BUILD_APPS")
+if not sdk:
+    required.add("AISUITE_BUILD_CODEX_TESTS")
+if missing := required - enabled:
+    raise SystemExit(f"Missing distribution features in {cache}: {sorted(missing)}")
 
 expected_version = os.environ["PACKAGE_VERSION"] + ("-r" if sdk else "-") + os.environ["PACKAGE_RELEASE"]
 packages = {}
@@ -101,9 +120,6 @@ for path in Path(os.environ["OUTPUT_DIR"]).glob("*." + family):
 if sdk:
     staging, = (sdk / "staging_dir").glob("target-*")
     check_sdk(staging)
-elif any(line.startswith(("AISUITE_BUILD_", "AISUITE_ENABLE_")) and ":BOOL=OFF" in line
-         and not line.startswith("AISUITE_ENABLE_ASAN:") for line in cache):
-    raise SystemExit("A distribution feature is disabled")
 
 if packages.keys() != ({"aisuite"} if sdk else {"aisuite", "aisuite-dev"}):
     raise SystemExit("Incomplete runtime and SDK package set")

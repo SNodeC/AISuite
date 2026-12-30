@@ -2,7 +2,7 @@
   "schema": 2,
   "package": "aisuite",
   "title": "AISuite",
-  "releases": ">=4.0.0",
+  "releases": ">4.0.0",
   "depends_on": [
     {
       "package": "snodec",

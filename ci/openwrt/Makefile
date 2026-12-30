@@ -51,6 +51,8 @@ define Build/Configure
 	$(if $(NODE_HOST),$(TAR) -xzf $(DL_DIR)/$(NODE_HOST).tar.gz -C "$(PKG_BUILD_DIR)")
 	sh "$(CURDIR)/../snode.c/stage-nlohmann-json.sh" "$(STAGING_DIR)" "$(JSON_CMAKE_STAGE)"
 	$(call Build/Configure/Default)
+	# The SDK may remove the cache immediately after compilation.
+	$(if $(AISUITE_PACKAGE_VERSION),$(INSTALL_DATA) "$(CMAKE_BINARY_DIR)/CMakeCache.txt" "$(TOPDIR)/tmp/aisuite.cache")
 endef
 
 define Build/InstallDev
