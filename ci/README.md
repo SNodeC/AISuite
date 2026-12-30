@@ -1,6 +1,6 @@
 # Repository-owned package builds
 
-[Schema 2](packages.json) declares SNode.C 7.x for AISuite releases after 4.0.0. The 4.0.0 source predates the musl header fix and the observation API required by MQTTMCP. Core-ci selects a compatible release and freezes the exact version and revision per target. The worker supplies tagged source in `SOURCE_DIR`, packaging files in `CI_DIR` and bindings in `DEPENDENCIES_JSON`. Rocky Linux 9 builds use GCC Toolset 14.
+[Schema 2](packages.json) declares SNode.C 7.x for AISuite releases starting at 4.0.0. Earlier sources lack the OpenWrt SDK support. Core-ci selects a compatible release and freezes the exact version and revision per target. The worker supplies tagged source in `SOURCE_DIR`, packaging files in `CI_DIR` and bindings in `DEPENDENCIES_JSON`. Rocky Linux 9 builds use GCC Toolset 14.
 
 The native and [OpenWrt](openwrt/README.md) hooks enable the applications, provider adapters, TLS, WebSocket, RFCOMM and both SDKs. Native packages separate the bridge and controller from the static SDK and frontend archive. OpenWrt stages development files for subsequent builds. The package checks inspect the resulting archives and SDK exports.
 
